@@ -1,0 +1,414 @@
+schema: lumascale.semantic_index.v1
+purpose: >
+  Search-oriented YAML index for GitHub semantic search and ChatGPT context.
+  Use this file to route natural-language questions to the right source,
+  vault note, symbol, command, or constraint.
+
+search_intents:
+  "what is lumascale":
+    read:
+      - LumaScale Vault/00_Context/CONTEXT.md
+      - README.md
+      - docs/PROJECT_CONTEXT.md
+    tags: [product, overview, nursery-safe, midi, pygame]
+  "rules for codex or chatgpt":
+    read:
+      - LumaScale Vault/00_Context/CODEX_RULES.md
+      - LumaScale Vault/00_Context/CHATGPT_CONTEXT.yml
+    tags: [codex, chatgpt, constraints, verification]
+  "architecture data flow":
+    read:
+      - docs/ARCHITECTURE.md
+      - LumaScale Vault/02_Software/Architecture.md
+      - main.py
+    symbols:
+      - load_midi_events
+      - build_visual_event_plan
+      - make_midi_audio_file
+      - draw_frame
+      - build_led_frame
+    tags: [architecture, data-flow, pygame, midi]
+  "note color mapping":
+    read:
+      - main.py
+      - LumaScale Vault/04_Design/Note_Color_Position_Map.md
+      - README.md
+    symbols:
+      - NOTE_MAP
+      - NOTE_ORDER
+      - PITCH_CLASS_TO_NOTE
+      - KEY_TO_NOTE
+    tags: [note-map, color, pitch-class, keyboard, visual-language]
+  "midi parser playback visual maps":
+    read:
+      - main.py
+      - LumaScale Vault/02_Software/MIDI_Pipeline.md
+    symbols:
+      - VisualNoteEvent
+      - MidiLoadResult
+      - load_midi_events
+      - build_visual_event_plan
+      - ensure_visual_map_for_midi
+      - write_visual_map
+      - update_midi_mode
+    tags: [midi, pretty-midi, visual-map, playback, deterministic]
+  "audio renderer midi snd score snd":
+    read:
+      - main.py
+      - renderer_smoke_test.py
+      - LumaScale Vault/02_Software/Renderers.md
+    symbols:
+      - AUDIO_MODES
+      - AUDIO_MODE_BUTTON_LABELS
+      - make_midi_audio_file
+      - make_score_audio_file
+      - prepare_midi_for_audio
+      - apply_bass_shelf
+      - find_musescore_executable
+      - refresh_midi_sound_settings
+    tags: [audio, renderer, MIDI-SND, SCORE-SND, MuseScore, bass, cache]
+  "visualizer modes bars ring spiral led":
+    read:
+      - main.py
+      - music_debugger.py
+      - LumaScale Vault/02_Software/Visualizers.md
+    symbols:
+      - VISUAL_MODES
+      - draw_frame
+      - draw_zone
+      - draw_ring_visualizer
+      - draw_spiral_ring_visualizer
+      - draw_spiral_visualizer
+      - draw_led_ring_visualizer
+      - draw_led2_visualizer
+      - visual_cell_at
+      - send_music_debugger_display_mode
+    tags: [visualizer, bars, rings, spiral, LED, LED2, glow]
+  "playlist library sidebar UI":
+    read:
+      - main.py
+      - LumaScale Vault/02_Software/Pygame_App.md
+    symbols:
+      - Playlist
+      - PlaylistLibrary
+      - UIState
+      - load_playlist_library
+      - save_playlist_library
+      - draw_sidebar
+      - handle_app_mouse_down
+      - handle_playlist_rename_event
+      - handle_library_search_event
+      - add_track_to_playlist
+      - delete_library_track
+    tags: [playlist, library, sidebar, UI, drag-drop]
+  "keyboard mode":
+    read:
+      - main.py
+      - README.md
+      - LumaScale Vault/02_Software/Pygame_App.md
+    symbols:
+      - KEY_TO_NOTE
+      - NOTE_TO_KEY_CODE
+      - pressed_keyboard_notes
+      - handle_keyboard_mode
+      - make_keyboard_tones
+      - play_cell_tone
+      - switch_input_mode
+    tags: [keyboard, keys, note-preview, clickable-cells]
+  "music debugger":
+    read:
+      - music_debugger.py
+      - main.py
+      - LumaScale Vault/02_Software/Pygame_App.md
+    symbols:
+      - MusicDebuggerClient
+      - send_music_debugger_display_mode
+      - send_music_debugger_event
+      - send_music_debugger_timeline
+      - send_music_debugger_position
+      - DebugState
+      - handle_message
+      - draw_debugger
+      - draw_diagnostic_stream_mode
+      - run_debugger
+    tags: [debugger, piano-roll, diagnostic-stream, TRACE, ring-debugger]
+  "hardware led adapter scaffold":
+    read:
+      - led_adapters.py
+      - main.py
+      - LumaScale Vault/03_Hardware/Hardware_Prototype.md
+      - LumaScale Vault/03_Hardware/LED_Ring_and_Spiral_Options.md
+      - LumaScale Vault/03_Hardware/BOM.md
+      - LumaScale Vault/03_Hardware/Chicago_MVP_Build_Plan.md
+    symbols:
+      - LEDZone
+      - LEDFrame
+      - LEDAdapter
+      - NullLEDAdapter
+      - MockLEDAdapter
+      - create_led_adapter
+      - build_led_frame
+      - LED_RING_COUNTS
+      - LED_TOTAL_COUNT
+      - LED2_TOTAL_COUNT
+    tags: [hardware, LED, RGBW, adapter, mock, smart-light, ESP32, NeoPixel, 5V]
+  "chicago hardware build help novice maker lab":
+    read:
+      - LumaScale Vault/03_Hardware/Chicago_MVP_Build_Plan.md
+      - LumaScale Vault/03_Hardware/Maker_Lab_Questions.md
+      - LumaScale Vault/03_Hardware/BOM.md
+      - LumaScale Vault/06_Research/Prototypers_and_Vendors.md
+      - LumaScale Vault/05_Codex/Task_Backlog.md
+    external_sources:
+      - https://www.chipublib.org/maker-lab/
+      - https://cplmakerlab.github.io/equipment
+      - https://pumpingstationone.org/
+      - https://wiki.pumpingstationone.org/wiki/Category%3AElectronics
+      - https://mhub.org/prototyping-lab
+      - https://www.microcenter.com/site/stores/chicago.aspx
+      - https://kno.wled.ge/basics/getting-started/
+      - https://learn.adafruit.com/adafruit-neopixel-uberguide/powering-neopixels
+      - https://learn.adafruit.com/neopixel-levelshifter
+    tags: [chicago, novice, hardware-build, maker-lab, CPL, pumping-station-one, mHUB, WLED, ESP32, LED-strip, soldering, diffuser]
+  "cad product mvp led2 light puck enclosure electronics":
+    read:
+      - hardware/cad/lumascale_mvp_led2_design.md
+      - hardware/cad/lumascale_mvp_led2_puck.py
+      - hardware/cad/lumascale_mvp_led2_exploded.py
+      - LumaScale Vault/03_Hardware/Hardware_Prototype.md
+      - LumaScale Vault/03_Hardware/LED_Ring_and_Spiral_Options.md
+      - LumaScale Vault/03_Hardware/BOM.md
+    outputs:
+      - hardware/cad/lumascale_mvp_led2_puck.step
+      - hardware/cad/lumascale_mvp_led2_exploded.step
+      - hardware/cad/lumascale_mvp_led2_exploded.3mf
+      - hardware/cad/lumascale_mvp_led2_puck_iso.png
+      - hardware/cad/lumascale_mvp_led2_exploded_iso.png
+    symbols:
+      - led_layout_points
+      - spiral_strip_centerline
+      - make_spiral_strip_backing
+      - make_led_strip_segments
+      - make_led_pixel_bodies
+      - make_electronics_bundle
+      - make_feather_controller
+      - make_level_shifter
+      - make_power_distribution
+      - make_power_input_jack
+      - make_wire_harness
+      - make_rear_electronics_cover
+    tags: [cad, product, mvp, LED2, light-puck, enclosure, diffuser, stand, electronics, ESP32, NeoPixel, level-shifter, 5V, plug-in, rear-cover, spiral-strip, one-strip]
+  "testing verification commands":
+    read:
+      - renderer_smoke_test.py
+      - midi_test_fixtures.py
+      - LumaScale Vault/02_Software/Testing_and_Verification.md
+      - LumaScale Vault/00_Context/CODEX_RULES.md
+    commands:
+      - .venv/bin/python -m py_compile main.py music_debugger.py led_adapters.py
+      - .venv/bin/python renderer_smoke_test.py
+      - .venv/bin/python main.py --help
+      - .venv/bin/python music_debugger.py --help
+    tags: [testing, verification, smoke-test, py_compile, fixtures]
+  "roadmap next work":
+    read:
+      - docs/ROADMAP.md
+      - LumaScale Vault/05_Codex/Task_Backlog.md
+      - LumaScale Vault/00_Context/OPEN_QUESTIONS.md
+    tags: [roadmap, backlog, phase-1, phase-2, phase-3, phase-4]
+  "safety parent trust":
+    read:
+      - docs/PROJECT_CONTEXT.md
+      - LumaScale Vault/01_Product/Safety_and_Parent_Trust.md
+      - LumaScale Vault/06_Research/Infant_Safety.md
+      - LumaScale Vault/06_Research/LED_Safety.md
+    tags: [nursery-safe, parent-trust, brightness, night-mode, no-strobing]
+  "removed pipeline youtube import review midi snd 2":
+    read:
+      - CHANGELOG.md
+      - LumaScale Vault/00_Context/DECISIONS.md
+      - LumaScale Vault/00_Context/CONTEXT.md
+    tags: [removed, archived, not-current, do-not-reintroduce]
+
+source_index:
+  main.py:
+    summary: Main pygame application and largest source of runtime truth.
+    semantic_tags:
+      - pygame app
+      - CLI parser
+      - MIDI playback
+      - visualizer modes
+      - audio renderers
+      - playlists
+      - library
+      - keyboard mode
+      - music debugger client
+      - LED frame generation
+    core_symbols:
+      constants:
+        - NOTE_MAP
+        - AUDIO_MODES
+        - VISUAL_MODES
+        - RING_OCTAVES
+        - LED_RING_COUNTS
+        - LED_TOTAL_COUNT
+        - LED2_TOTAL_COUNT
+        - AUDIO_CACHE_DIR
+        - PLAYLISTS_FILE
+        - VISUAL_MAP_DIR
+      data_classes:
+        - ZoneState
+        - VisualNoteEvent
+        - MidiLoadResult
+        - ActiveMidiPlayback
+        - Playlist
+        - PlaylistLibrary
+        - UIState
+      functions:
+        MIDI:
+          - midi_pitch_to_note
+          - midi_pitch_to_octave
+          - load_midi_events
+          - build_visual_event_plan
+          - ensure_visual_map_for_midi
+          - run_map_imported_songs_cli
+        audio:
+          - make_midi_audio_file
+          - make_score_audio_file
+          - prepare_midi_for_audio
+          - apply_bass_shelf
+          - find_musescore_executable
+          - refresh_midi_sound_settings
+        visualizers:
+          - draw_frame
+          - draw_zone
+          - draw_ring_visualizer
+          - draw_spiral_ring_visualizer
+          - draw_spiral_visualizer
+          - draw_led_ring_visualizer
+          - draw_led2_visualizer
+        UI:
+          - draw_sidebar
+          - handle_app_mouse_down
+          - handle_app_mouse_up
+          - handle_playlist_rename_event
+          - handle_library_search_event
+        playback:
+          - start_midi_playback
+          - pause_playlist_playback
+          - resume_playlist_playback
+          - seek_playlist_playback
+          - start_next_playlist_item
+          - start_previous_playlist_item
+        hardware:
+          - build_led_frame
+  music_debugger.py:
+    summary: Optional second window for inspecting note timing and visualizer layouts.
+    semantic_tags:
+      - debugger
+      - piano roll
+      - ring debugger
+      - spiral debugger
+      - LED debugger
+      - diagnostic stream
+    core_symbols:
+      data_classes:
+        - NoteLane
+        - TimelineNote
+        - DebugEvent
+        - DebugState
+      functions:
+        - handle_message
+        - draw_note_highway
+        - draw_recent_events
+        - draw_equalizer
+        - draw_diagnostic_stream_mode
+        - draw_ring_debugger
+        - draw_spiral_ring_debugger
+        - draw_spiral_debugger
+        - draw_led_ring_debugger
+        - draw_led2_debugger
+        - run_debugger
+  led_adapters.py:
+    summary: Adapter boundary for future smart LED output.
+    semantic_tags:
+      - hardware scaffold
+      - LED adapter
+      - mock adapter
+      - no-op adapter
+    core_symbols:
+      data_classes:
+        - LEDZone
+        - LEDFrame
+      classes:
+        - LEDAdapter
+        - NullLEDAdapter
+        - MockLEDAdapter
+      functions:
+        - create_led_adapter
+  renderer_smoke_test.py:
+    summary: Smoke test for MIDI loading and audio renderers.
+    semantic_tags:
+      - smoke test
+      - renderer regression
+      - generated MIDI fixtures
+      - MIDI SND
+      - SCORE SND
+  midi_test_fixtures.py:
+    summary: Generates local MIDI fixture files under midi/test_fixtures.
+    semantic_tags:
+      - test fixtures
+      - MIDI generation
+      - simple melody
+      - dense MIDI
+      - chords
+      - arpeggio
+
+command_index:
+  compile:
+    command: .venv/bin/python -m py_compile main.py music_debugger.py led_adapters.py
+    use_for: Syntax and import-level check after source edits.
+  renderer_smoke:
+    command: .venv/bin/python renderer_smoke_test.py
+    use_for: MIDI loader, audio renderer, MuseScore fallback, generated fixture checks.
+  main_help:
+    command: .venv/bin/python main.py --help
+    use_for: Verify CLI parser and exposed flags.
+  launch_app:
+    command: .venv/bin/python main.py
+    use_for: Launch default app mode.
+  demo:
+    command: .venv/bin/python main.py --demo
+    use_for: Built-in Twinkle visual demo without demo audio.
+  midi_no_audio:
+    command: .venv/bin/python main.py --midi midi/twinkle-twinkle-little-star.mid --no-audio
+    use_for: Check MIDI visualization without audio.
+  mock_led:
+    command: .venv/bin/python main.py --midi midi/twinkle-twinkle-little-star.mid --led-adapter mock
+    use_for: Check LED adapter frame stream.
+
+do_not_assume_current:
+  - MIDI SND 2
+  - YouTube import pipeline
+  - review queue pipeline
+  - stem separation pipeline
+  - cloud music service integration
+  - Spotify integration
+  - real hardware connection
+  - committed generated audio
+  - committed local personal MIDI library
+
+context_update_policy:
+  after_code_change:
+    update_if_affected:
+      - LumaScale Vault/00_Context/CONTEXT.md
+      - LumaScale Vault/00_Context/CHATGPT_CONTEXT.yml
+      - LumaScale Vault/00_Context/SEMANTIC_INDEX.yml
+      - LumaScale Vault/00_Context/CODEX_RULES.md
+      - LumaScale Vault/02_Software/Architecture.md
+      - LumaScale Vault/02_Software/Testing_and_Verification.md
+      - relevant product, hardware, design, or research note
+  verification_before_update:
+    - rg --files
+    - rg for relevant constants, functions, CLI flags, and docs
+  rule: Do not invent facts. Document removed features only when confirmed by source, docs, or changelog.

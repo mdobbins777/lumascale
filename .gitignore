@@ -17,6 +17,9 @@ imports/
 library/
 midi/test_fixtures/
 
+# CAD Explorer generated sidecars
+hardware/cad/.*.step.glb
+
 # Local credentials and machine-specific settings
 .env
 .env.*

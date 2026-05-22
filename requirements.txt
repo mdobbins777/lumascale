@@ -1,17 +1,2 @@
 pygame
 pretty_midi
-google-api-python-client
-yt-dlp
-python-dotenv
-requests
-# Heavy audio ML stack: not yet compatible with Python 3.14.
-# Install these in a Python 3.11/3.12 venv to enable stems->MIDI conversion.
-librosa; python_version < "3.13"
-soundfile; python_version < "3.13"
-pydub; python_version < "3.13"
-basic-pitch; python_version < "3.13"
-demucs; python_version < "3.13"
-coremltools; python_version < "3.13" and sys_platform == "darwin"
-torchcodec; python_version < "3.13"
-scipy==1.12.0; python_version < "3.13"
-scikit-learn==1.5.1; python_version < "3.13"

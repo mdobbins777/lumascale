@@ -18,11 +18,10 @@ import copy
 import hashlib
 import json
 import math
-import queue
+import os
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import wave
 from dataclasses import dataclass, field
@@ -51,23 +50,34 @@ AUDIO_CACHE_DIR = Path(__file__).resolve().parent / ".lumascale_audio"
 PLAYLIST_BAR_HEIGHT = 36
 PLAYLISTS_FILE = Path(__file__).resolve().parent / ".lumascale_playlists.json"
 VISUAL_MAP_DIR = Path(__file__).resolve().parent / "library" / "visual_maps"
-VISUAL_MAP_VERSION = "chromatic-12-v2-melody-plan-60fps"
-MELODY_GROUP_SECONDS = 0.09
+VISUAL_MAP_VERSION = "chromatic-12-v3-balanced-60fps"
 SIDEBAR_OPEN_WIDTH = 320
 SIDEBAR_CLOSED_WIDTH = 44
 APP_TONE_OCTAVES = range(2, 7)
-AUDIO_MODES = ("midi", "midi2")
+AUDIO_MODES = ("midi", "score")
 NATIVE_AUDIO_MODES: tuple[str, ...] = ()
 AUDIO_MODE_LABELS = {
     "midi": "midi snd",
-    "midi2": "midi snd 2",
+    "score": "score snd",
 }
 AUDIO_MODE_BUTTON_LABELS = {
     "midi": "MIDI SND",
-    "midi2": "MIDI SND 2",
+    "score": "SCORE SND",
 }
-VISUAL_MODES = ("bars", "rings")
+MUSESCORE_APP_PATH = Path("/Applications/MuseScore 4.app/Contents/MacOS/mscore")
+BASS_MIN = 0.50
+BASS_MAX = 2.50
+VISUAL_MODES = ("bars", "rings", "spiral_ring", "spiral", "leds", "led2")
 RING_OCTAVES = (2, 3, 4, 5, 6)
+# Target hardware preview layout: the two innermost rings are BPM-only, and
+# every note ring is divisible by 12 so chromatic note regions are even.
+LED_NOTE_ROWS_PER_OCTAVE = 3
+LED_NOTE_RING_COUNTS = tuple(12 * index for index in range(1, len(RING_OCTAVES) * LED_NOTE_ROWS_PER_OCTAVE + 1))
+LED_RING_COUNTS = (1, 8, *LED_NOTE_RING_COUNTS)
+LED_BPM_RING_INDICES = (0, 1)
+LED_NOTE_RING_INDICES = tuple(range(2, len(LED_RING_COUNTS)))
+LED_TOTAL_COUNT = sum(LED_RING_COUNTS)
+LED2_TOTAL_COUNT = 1 + 12 * len(RING_OCTAVES)
 BRIGHTNESS_MIN = 0.60
 BRIGHTNESS_MAX = 2.75
 SENSITIVITY_MIN = 0.45
@@ -306,7 +316,6 @@ class VisualNoteEvent:
     octave: int
     velocity: int = 96
     duration: float = 0.0
-    is_melody: bool = False
 
 
 @dataclass(frozen=True)
@@ -330,7 +339,6 @@ class ActiveMidiPlayback:
     audio_player: AudioPlayer | None = None
     tempo: float = 1.0
     bpm: float = 120.0
-    melody_only: bool = False
     next_index: int = 0
     last_playback_time: float | None = None
     paused: bool = False
@@ -408,18 +416,18 @@ class UIState:
     autoplay: bool = True
     input_mode: str = "midi"
     audio_mode: str = "midi"
-    audio_picker_open: bool = False
     visual_mode: str = "bars"
-    melody_only: bool = False
     music_debugger_open: bool = False
     brightness: float = 1.0
     sensitivity: float = 1.0
     tone_sharpness: float = 1.0
     tempo: float = 1.0
+    bass: float = 1.0
     dragging_brightness: bool = False
     dragging_sensitivity: bool = False
     dragging_sharpness: bool = False
     dragging_tempo: bool = False
+    dragging_bass: bool = False
     playlists_open: bool = True
     library_open: bool = True
     expanded_playlist_indices: set[int] = field(default_factory=lambda: {0})
@@ -451,22 +459,6 @@ class UIState:
     library_row_rects: list[tuple[Path, pygame.Rect]] = field(default_factory=list)
     library_play_rects: list[tuple[Path, pygame.Rect]] = field(default_factory=list)
     library_delete_rects: list[tuple[Path, pygame.Rect]] = field(default_factory=list)
-    import_panel_open: bool = False
-    import_tab: str = "search"
-    import_search: str = ""
-    import_search_active: bool = False
-    import_results: list[dict[str, str]] = field(default_factory=list)
-    selected_youtube_index: int = -1
-    import_status: str = ""
-    import_error: str = ""
-    import_include_bass: bool = False
-    import_use_stems: bool = True
-    import_worker: threading.Thread | None = None
-    import_events: queue.Queue = field(default_factory=queue.Queue)
-    review_imports: list[dict[str, object]] = field(default_factory=list)
-    selected_review_index: int = 0
-    selected_candidate_index: int = 0
-    review_add_to_playlist: bool = False
 
 
 @dataclass
@@ -638,10 +630,11 @@ def send_music_debugger_display_mode(
 
     if not debugger.is_running():
         return
+    debugger_mode = visual_mode if visual_mode in {"rings", "spiral_ring", "spiral", "leds", "led2"} else "piano"
     debugger.send(
         {
             "type": "display_mode",
-            "mode": "rings" if visual_mode == "rings" else "piano",
+            "mode": debugger_mode,
             "octaves": list(RING_OCTAVES),
         }
     )
@@ -652,7 +645,6 @@ def send_music_debugger_event(
     event: VisualNoteEvent,
     elapsed: float,
     source: str,
-    melody_only: bool,
 ) -> None:
     """Mirror one visual note trigger into the optional debugger window."""
 
@@ -668,9 +660,7 @@ def send_music_debugger_event(
             "pitch": visual_event_pitch(event),
             "velocity": event.velocity,
             "duration": event.duration,
-            "is_melody": event.is_melody,
             "source": source,
-            "melody_only": melody_only,
         }
     )
 
@@ -704,7 +694,6 @@ def send_music_debugger_timeline(
                     "octave": event.octave,
                     "pitch": visual_event_pitch(event),
                     "velocity": event.velocity,
-                    "is_melody": event.is_melody,
                 }
                 for event in visible_events
             ],
@@ -769,18 +758,13 @@ def parse_args() -> argparse.Namespace:
         "--audio-mode",
         choices=AUDIO_MODES,
         default="midi",
-        help="choose the legacy MIDI renderer or the role-aware midi snd 2 renderer",
-    )
-    parser.add_argument(
-        "--midi-render-debug",
-        type=Path,
-        help="render/analyze one MIDI file with midi snd 2 and print the debug report",
+        help="choose MIDI audio renderer",
     )
     parser.add_argument(
         "--visualizer",
         choices=VISUAL_MODES,
         default="bars",
-        help="choose the straight bar visualizer or multi-octave ring visualizer",
+        help="choose bars, ring, spiral ring, spiral LED, or an LED preview",
     )
     parser.add_argument(
         "--led-adapter",
@@ -793,60 +777,20 @@ def parse_args() -> argparse.Namespace:
         help="optional host or identifier for a future smart LED bridge",
     )
     parser.add_argument(
-        "--youtube-search",
-        metavar="QUERY",
-        help="search YouTube and print the top video results",
-    )
-    parser.add_argument(
-        "--youtube-import",
-        metavar="URL",
-        help="download one YouTube video, convert it, and leave MIDI candidates pending review",
-    )
-    parser.add_argument(
-        "--review-imports",
-        action="store_true",
-        help="open the app directly to the pending import review screen",
-    )
-    parser.add_argument(
-        "--process-imports",
-        action="store_true",
-        help="process pending imports that already have source_audio.wav",
-    )
-    parser.add_argument(
         "--map-imported-songs",
         action="store_true",
         help="precompute deterministic visual maps for existing library and imported MIDI files",
     )
-    parser.add_argument(
-        "--include-bass",
-        action="store_true",
-        help="include bass.wav in YouTube import MIDI conversion",
-    )
-    parser.add_argument(
-        "--no-stems",
-        action="store_true",
-        help="skip Demucs stem separation and convert the full song audio directly",
-    )
 
     args = parser.parse_args()
-    cli_actions = sum(
-        bool(value)
-        for value in (
-            args.youtube_search,
-            args.youtube_import,
-            args.process_imports,
-            args.map_imported_songs,
-        )
-    )
-    selected_modes = sum(bool(value) for value in (args.app, args.demo, args.midi, args.keyboard, args.review_imports))
+    cli_actions = sum(bool(value) for value in (args.map_imported_songs,))
+    selected_modes = sum(bool(value) for value in (args.app, args.demo, args.midi, args.keyboard))
     if cli_actions > 1:
-        parser.error("choose only one YouTube pipeline command at a time")
+        parser.error("choose only one maintenance command at a time")
     if cli_actions and selected_modes:
-        parser.error("YouTube pipeline commands cannot be combined with app/demo/MIDI/keyboard modes")
+        parser.error("maintenance commands cannot be combined with app/demo/MIDI/keyboard modes")
     if selected_modes > 1:
-        parser.error("choose only one mode: --app, --demo, --midi, --keyboard, or --review-imports")
-    if args.review_imports:
-        args.app = True
+        parser.error("choose only one mode: --app, --demo, --midi, or --keyboard")
     if selected_modes == 0 and cli_actions == 0:
         args.app = True
     return args
@@ -1095,6 +1039,10 @@ def clamp_tempo(value: float) -> float:
     return max(TEMPO_MIN, min(TEMPO_MAX, value))
 
 
+def clamp_bass(value: float) -> float:
+    return max(BASS_MIN, min(BASS_MAX, value))
+
+
 def brightness_to_slider_amount(brightness: float) -> float:
     brightness = clamp_brightness(brightness)
     return (brightness - BRIGHTNESS_MIN) / (BRIGHTNESS_MAX - BRIGHTNESS_MIN)
@@ -1113,6 +1061,11 @@ def sharpness_to_slider_amount(sharpness: float) -> float:
 def tempo_to_slider_amount(tempo: float) -> float:
     tempo = clamp_tempo(tempo)
     return (tempo - TEMPO_MIN) / (TEMPO_MAX - TEMPO_MIN)
+
+
+def bass_to_slider_amount(bass: float) -> float:
+    bass = clamp_bass(bass)
+    return (bass - BASS_MIN) / (BASS_MAX - BASS_MIN)
 
 
 def set_brightness_from_slider(ui: UIState, mouse_x: int, slider_rect: pygame.Rect) -> None:
@@ -1139,6 +1092,12 @@ def set_tempo_from_slider(ui: UIState, mouse_x: int, slider_rect: pygame.Rect) -
     ui.tempo = TEMPO_MIN + amount * (TEMPO_MAX - TEMPO_MIN)
 
 
+def set_bass_from_slider(ui: UIState, mouse_x: int, slider_rect: pygame.Rect) -> None:
+    amount = (mouse_x - slider_rect.left) / max(1, slider_rect.width)
+    amount = max(0.0, min(1.0, amount))
+    ui.bass = BASS_MIN + amount * (BASS_MAX - BASS_MIN)
+
+
 def midi_pitch_to_note(pitch: int) -> str | None:
     """Convert any MIDI pitch to a chromatic LumaScale note zone."""
 
@@ -1157,81 +1116,19 @@ def visual_event_pitch(event: VisualNoteEvent) -> int:
     return (event.octave + 1) * 12 + NOTE_MAP[event.note]["pitch_class"]
 
 
-def melody_candidate_score(
-    event: VisualNoteEvent,
-    previous_pitch: int | None,
-    previous_start: float | None,
-) -> float:
-    pitch = visual_event_pitch(event)
-    duration = max(0.0, event.duration)
-    score = pitch * 1.35 + event.velocity * 0.22 + min(duration, 1.4) * 18.0
-    if pitch < 48:
-        score -= (48 - pitch) * 3.6
-    if pitch > 88:
-        score -= (pitch - 88) * 1.9
-    if duration < 0.07:
-        score -= 16.0
-    if previous_pitch is not None and previous_start is not None and event.start - previous_start < 3.0:
-        distance = abs(pitch - previous_pitch)
-        score -= min(30.0, distance * 1.25)
-        if distance <= 7:
-            score += 9.0
-    return score
-
-
-def group_events_for_melody(events: list[VisualNoteEvent]) -> list[list[tuple[int, VisualNoteEvent]]]:
-    indexed_events = sorted(enumerate(events), key=lambda item: item[1].start)
-    groups: list[list[tuple[int, VisualNoteEvent]]] = []
-    current_group: list[tuple[int, VisualNoteEvent]] = []
-    group_start = 0.0
-
-    for indexed_event in indexed_events:
-        event = indexed_event[1]
-        if not current_group or event.start - group_start <= MELODY_GROUP_SECONDS:
-            if not current_group:
-                group_start = event.start
-            current_group.append(indexed_event)
-            continue
-        groups.append(current_group)
-        current_group = [indexed_event]
-        group_start = event.start
-
-    if current_group:
-        groups.append(current_group)
-    return groups
-
-
-def identify_melody_event_indexes(events: list[VisualNoteEvent]) -> set[int]:
-    melody_indexes: set[int] = set()
-    previous_pitch: int | None = None
-    previous_start: float | None = None
-
-    for group in group_events_for_melody(events):
-        best_index, best_event = max(
-            group,
-            key=lambda item: melody_candidate_score(item[1], previous_pitch, previous_start),
-        )
-        melody_indexes.add(best_index)
-        previous_pitch = visual_event_pitch(best_event)
-        previous_start = best_event.start
-
-    return melody_indexes
-
-
 def build_visual_event_plan(events: list[VisualNoteEvent]) -> list[VisualNoteEvent]:
     """
     Precompute a deterministic visual plan from raw MIDI note starts.
 
     The screen can only show one brightness value per note zone per frame, so
     same-zone repeats inside a 60 FPS frame are combined into one stronger
-    pulse. Different note zones are preserved, and the highest note in each
-    onset group gets a small velocity lift so melody-like notes stay visible.
+    pulse. Different note zones are preserved without melody detection or
+    melody-specific boosts.
     """
 
     if not events:
         return []
 
-    melody_indexes = identify_melody_event_indexes(events)
     buckets: dict[int, list[tuple[int, VisualNoteEvent]]] = {}
     for index, event in enumerate(events):
         bucket = round(event.start / VISUAL_EVENT_BUCKET_SECONDS)
@@ -1246,26 +1143,16 @@ def build_visual_event_plan(events: list[VisualNoteEvent]) -> list[VisualNoteEve
         for index, event in bucket_events:
             counts[event.note] = counts.get(event.note, 0) + 1
             previous_pair = by_note.get(event.note)
-            event_is_melody = index in melody_indexes
             if previous_pair is None:
                 by_note[event.note] = (index, event)
                 continue
             previous_index, previous = previous_pair
-            previous_is_melody = previous_index in melody_indexes
-            if (event_is_melody, visual_event_pitch(event), event.velocity) > (
-                previous_is_melody,
-                visual_event_pitch(previous),
-                previous.velocity,
-            ):
+            if (event.velocity, visual_event_pitch(event)) > (previous.velocity, visual_event_pitch(previous)):
                 by_note[event.note] = (index, event)
 
         for index, event in sorted(by_note.values(), key=lambda item: visual_event_pitch(item[1])):
-            is_melody = index in melody_indexes
             repeat_boost = 10 * (counts.get(event.note, 1) - 1)
-            if is_melody:
-                velocity = min(127, max(event.velocity, 108) + repeat_boost + 24)
-            else:
-                velocity = max(18, min(92, round(event.velocity * 0.54) + repeat_boost))
+            velocity = max(1, min(127, event.velocity + repeat_boost))
             planned_events.append(
                 VisualNoteEvent(
                     start=group_start,
@@ -1273,7 +1160,6 @@ def build_visual_event_plan(events: list[VisualNoteEvent]) -> list[VisualNoteEve
                     octave=event.octave,
                     velocity=velocity,
                     duration=event.duration,
-                    is_melody=is_melody,
                 )
             )
 
@@ -1288,7 +1174,6 @@ def visual_event_to_dict(event: VisualNoteEvent) -> dict[str, object]:
         "octave": event.octave,
         "velocity": event.velocity,
         "duration": round(event.duration, 6),
-        "is_melody": event.is_melody,
     }
 
 
@@ -1303,7 +1188,6 @@ def visual_event_from_dict(data: object) -> VisualNoteEvent | None:
         octave = int(data.get("octave", 4))
         velocity = int(data.get("velocity", 96))
         duration = max(0.0, float(data.get("duration", 0.0)))
-        is_melody = bool(data.get("is_melody", False))
     except (TypeError, ValueError):
         return None
     return VisualNoteEvent(
@@ -1312,7 +1196,6 @@ def visual_event_from_dict(data: object) -> VisualNoteEvent | None:
         octave=octave,
         velocity=max(1, min(127, velocity)),
         duration=duration,
-        is_melody=is_melody,
     )
 
 
@@ -1385,7 +1268,6 @@ def write_visual_map(
         "note_color_mapping_version": "chromatic-12-v1",
         "raw_event_count": len(raw_events),
         "visual_event_count": len(visual_events),
-        "melody_event_count": sum(1 for event in visual_events if event.is_melody),
         "unique_frame_note_zone_count": len(raw_frame_note_pairs),
         "duration_seconds": midi_length,
         "events": [visual_event_to_dict(event) for event in visual_events],
@@ -1494,78 +1376,239 @@ def load_midi_events(path: Path) -> MidiLoadResult:
     )
 
 
-def instrument_melody_bias(instrument: object) -> float:
-    name = str(getattr(instrument, "name", "") or "").lower()
-    bias = 0.0
-    if any(word in name for word in ("melody", "lead", "vocal", "voice", "right", "solo", "flute", "violin", "sax", "trumpet")):
-        bias += 24.0
-    if any(word in name for word in ("bass", "left", "chord", "pad", "accomp", "drum", "rhythm")):
-        bias -= 28.0
-    program = int(getattr(instrument, "program", 0) or 0)
-    if 32 <= program <= 39:
-        bias -= 28.0
-    if 40 <= program <= 56 or 65 <= program <= 80:
-        bias += 8.0
-    return bias
+def midi_pitch_to_frequency_value(pitch: int) -> float:
+    """Return equal-tempered frequency for a raw MIDI pitch."""
+
+    return 440.0 * (2.0 ** ((pitch - 69) / 12.0))
 
 
-def midi_note_melody_score(
-    midi_note: object,
-    instrument: object,
-    previous_pitch: int | None,
-    previous_start: float | None,
-) -> float:
-    pitch = int(getattr(midi_note, "pitch", 60))
-    velocity = int(getattr(midi_note, "velocity", 96))
-    start = float(getattr(midi_note, "start", 0.0))
-    duration = max(0.0, float(getattr(midi_note, "end", start)) - start)
-    event = VisualNoteEvent(
-        start=start,
-        note=PITCH_CLASS_TO_NOTE.get(pitch % 12, "C"),
-        octave=midi_pitch_to_octave(pitch),
-        velocity=velocity,
-        duration=duration,
-    )
-    return melody_candidate_score(event, previous_pitch, previous_start) + instrument_melody_bias(instrument)
+def bass_velocity_multiplier(pitch: int, bass: float) -> float:
+    """Scale low-register MIDI velocities from the BASS slider."""
+
+    bass = clamp_bass(bass)
+    depth = max(0.0, min(1.0, (64 - pitch) / 24.0))
+    return 1.0 + (bass - 1.0) * depth
 
 
-def identify_melody_midi_note_keys(midi_data: object) -> set[tuple[int, int]]:
-    candidates: list[tuple[int, int, object, object]] = []
-    for instrument_index, instrument in enumerate(getattr(midi_data, "instruments", [])):
-        if getattr(instrument, "is_drum", False):
-            continue
-        for note_index, midi_note in enumerate(getattr(instrument, "notes", [])):
-            candidates.append((instrument_index, note_index, instrument, midi_note))
+def prepare_midi_for_audio(
+    midi_data: object,
+    sharpness: float,
+    tempo: float,
+    bass: float,
+) -> object:
+    """Copy MIDI and apply LumaScale playback controls before rendering."""
 
-    candidates.sort(key=lambda item: float(getattr(item[3], "start", 0.0)))
-    groups: list[list[tuple[int, int, object, object]]] = []
-    current_group: list[tuple[int, int, object, object]] = []
-    group_start = 0.0
+    amount = sharpness_amount(sharpness)
+    crisp = amount ** 1.35
+    tempo = clamp_tempo(tempo)
+    midi_for_audio = copy.deepcopy(midi_data)
+    duration_scale = 1.0 - 0.48 * crisp
+    for instrument in getattr(midi_for_audio, "instruments", []):
+        is_drum = getattr(instrument, "is_drum", False)
+        adjusted_notes = []
+        for midi_note in getattr(instrument, "notes", []):
+            note_start = float(midi_note.start)
+            duration = max(0.02, float(midi_note.end) - note_start)
+            adjusted_duration = duration
+            if not is_drum:
+                pitch = int(getattr(midi_note, "pitch", 60))
+                multiplier = bass_velocity_multiplier(pitch, bass)
+                midi_note.velocity = int(max(1, min(127, round(float(midi_note.velocity) * multiplier))))
+                new_duration = max(0.045, duration * duration_scale)
+                adjusted_duration = min(duration, new_duration)
+            midi_note.start = note_start / tempo
+            midi_note.end = (note_start + adjusted_duration) / tempo
+            adjusted_notes.append(midi_note)
+        instrument.notes = adjusted_notes
+    return midi_for_audio
+
+
+def apply_bass_shelf(np: object, stereo: object, bass: float, sample_rate: int) -> object:
+    """Apply a broad low-frequency shelf so bass lines can be heard."""
+
+    bass = clamp_bass(bass)
+    if abs(bass - 1.0) < 0.01 or len(stereo) == 0:
+        return stereo
+
+    spectrum = np.fft.rfft(stereo, axis=0)
+    frequencies = np.fft.rfftfreq(len(stereo), d=1.0 / sample_rate)
+    shelf = 1.0 / (1.0 + (frequencies / 280.0) ** 4)
+    gain = 1.0 + (bass - 1.0) * 0.95 * shelf
+    processed = np.fft.irfft(spectrum * gain[:, None], n=len(stereo), axis=0).astype(np.float32)
+    peak = float(np.max(np.abs(processed))) if len(processed) else 0.0
+    if peak > 0.96:
+        processed *= 0.96 / peak
+    return processed
+
+
+def find_musescore_executable() -> Path | None:
+    """Find a local MuseScore CLI binary for higher-quality MIDI rendering."""
+
+    env_path = os.environ.get("LUMASCALE_MUSESCORE")
+    candidates = [
+        Path(env_path).expanduser() if env_path else None,
+        MUSESCORE_APP_PATH,
+        Path("/Applications/MuseScore 3.app/Contents/MacOS/mscore"),
+        Path("/Applications/MuseScore.app/Contents/MacOS/mscore"),
+    ]
+    for name in ("mscore", "musescore", "musescore4"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
     for candidate in candidates:
-        start = float(getattr(candidate[3], "start", 0.0))
-        if not current_group or start - group_start <= MELODY_GROUP_SECONDS:
-            if not current_group:
-                group_start = start
-            current_group.append(candidate)
-            continue
-        groups.append(current_group)
-        current_group = [candidate]
-        group_start = start
-    if current_group:
-        groups.append(current_group)
+        if candidate is not None and candidate.exists():
+            return candidate
+    return None
 
-    melody_keys: set[tuple[int, int]] = set()
-    previous_pitch: int | None = None
-    previous_start: float | None = None
-    for group in groups:
-        instrument_index, note_index, instrument, midi_note = max(
-            group,
-            key=lambda item: midi_note_melody_score(item[3], item[2], previous_pitch, previous_start),
+
+def wav_duration(path: Path) -> float:
+    with wave.open(str(path), "rb") as wav_file:
+        return wav_file.getnframes() / max(1, wav_file.getframerate())
+
+
+def ensure_pcm16_wav(path: Path) -> bool:
+    """Convert renderer WAV output to 16-bit PCM so seeking and bass EQ work."""
+
+    try:
+        with wave.open(str(path), "rb") as wav_file:
+            if wav_file.getsampwidth() == 2 and wav_file.getcomptype() == "NONE":
+                return True
+    except wave.Error:
+        pass
+
+    converted = path.with_name(f"{path.stem}-pcm16.wav")
+    afconvert = shutil.which("afconvert")
+    if afconvert:
+        command = [afconvert, str(path), str(converted), "-f", "WAVE", "-d", "LEI16"]
+    else:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return False
+        command = [ffmpeg, "-y", "-i", str(path), "-acodec", "pcm_s16le", str(converted)]
+
+    completed = subprocess.run(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if completed.returncode != 0 or not converted.exists():
+        return False
+    os.replace(converted, path)
+    return True
+
+
+def post_process_wav_bass(path: Path, bass: float) -> float:
+    """Apply the BASS slider to an existing 16-bit WAV and return duration."""
+
+    if not ensure_pcm16_wav(path):
+        return 0.0
+    if abs(clamp_bass(bass) - 1.0) < 0.01:
+        return wav_duration(path)
+
+    try:
+        import numpy as np
+    except ImportError:
+        return wav_duration(path)
+
+    with wave.open(str(path), "rb") as wav_file:
+        channels = wav_file.getnchannels()
+        sample_width = wav_file.getsampwidth()
+        sample_rate = wav_file.getframerate()
+        frames = wav_file.readframes(wav_file.getnframes())
+
+    if sample_width != 2 or channels not in {1, 2}:
+        return wav_duration(path)
+
+    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    if channels == 1:
+        stereo = np.column_stack((samples, samples))
+    else:
+        stereo = samples.reshape(-1, channels)
+
+    processed = apply_bass_shelf(np, stereo, bass, sample_rate)
+    output = np.ascontiguousarray(processed * 32767, dtype=np.int16)
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(2)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(output.tobytes())
+    return len(processed) / sample_rate
+
+
+def make_score_audio_file(
+    midi_data: object,
+    source_path: Path,
+    loop_length: float,
+    sharpness: float,
+    tempo: float = 1.0,
+    bass: float = 1.0,
+) -> AudioPlayer | None:
+    """Render MIDI with local MuseScore when available."""
+
+    mscore = find_musescore_executable()
+    if mscore is None:
+        print("MuseScore was not found. Falling back to MIDI SND.", file=sys.stderr)
+        return None
+
+    AUDIO_CACHE_DIR.mkdir(exist_ok=True)
+    sharpness_pct = round(clamp_sharpness(sharpness) * 100)
+    tempo_pct = round(clamp_tempo(tempo) * 100)
+    bass_pct = round(clamp_bass(bass) * 100)
+    try:
+        fingerprint = midi_file_fingerprint(source_path)[:8]
+    except OSError:
+        fingerprint = "runtime"
+    stem = f"{source_path.stem}-{fingerprint}-score-sh{sharpness_pct}-t{tempo_pct}-b{bass_pct}"
+    midi_path = AUDIO_CACHE_DIR / f"{stem}.mid"
+    output_path = AUDIO_CACHE_DIR / f"{stem}.wav"
+    if output_path.exists() and output_path.stat().st_size > 44:
+        if ensure_pcm16_wav(output_path):
+            return AudioPlayer(path=output_path, duration=wav_duration(output_path))
+        return AudioPlayer(path=output_path, duration=max(0.0, loop_length / clamp_tempo(tempo)))
+
+    midi_for_audio = prepare_midi_for_audio(midi_data, sharpness, tempo, bass)
+    try:
+        midi_for_audio.write(str(midi_path))
+    except Exception as exc:
+        print(f"Could not prepare MIDI for Score SND: {exc}", file=sys.stderr)
+        return None
+
+    env = os.environ.copy()
+    env.setdefault("LC_ALL", "en_US.UTF-8")
+    env.setdefault("LANG", "en_US.UTF-8")
+    command = [
+        str(mscore),
+        "-f",
+        "--sound-profile",
+        "MuseScore Basic",
+        "-o",
+        str(output_path),
+        str(midi_path),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            timeout=120,
+            check=False,
         )
-        melody_keys.add((instrument_index, note_index))
-        previous_pitch = int(getattr(midi_note, "pitch", 60))
-        previous_start = float(getattr(midi_note, "start", 0.0))
-    return melody_keys
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Could not run Score SND renderer: {exc}", file=sys.stderr)
+        return None
+
+    if completed.returncode != 0 or not output_path.exists():
+        message = (completed.stderr or completed.stdout or "unknown error").strip().splitlines()
+        print(f"Score SND render failed: {' / '.join(message[-3:])}", file=sys.stderr)
+        return None
+
+    duration = post_process_wav_bass(output_path, bass)
+    if duration <= 0:
+        duration = max(0.0, loop_length / clamp_tempo(tempo))
+    return AudioPlayer(path=output_path, duration=duration)
 
 
 def make_midi_audio_file(
@@ -1574,7 +1617,8 @@ def make_midi_audio_file(
     loop_length: float,
     sharpness: float,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    audio_mode: str = "midi",
+    bass: float = 1.0,
 ) -> AudioPlayer | None:
     """
     Synthesize MIDI into a gentle sine-wave WAV file.
@@ -1583,43 +1627,21 @@ def make_midi_audio_file(
     needing a soundfont, external synthesizer, or hardware MIDI setup.
     """
 
+    if audio_mode == "score":
+        score_player = make_score_audio_file(midi_data, source_path, loop_length, sharpness, tempo, bass)
+        if score_player is not None:
+            return score_player
+
     try:
         import numpy as np
     except ImportError:
         print("numpy is required for MIDI audio and should install with pretty_midi.", file=sys.stderr)
         return None
 
+    tempo = clamp_tempo(tempo)
     amount = sharpness_amount(sharpness)
     crisp = amount ** 1.35
-    tempo = clamp_tempo(tempo)
-    midi_for_audio = copy.deepcopy(midi_data)
-    melody_keys = identify_melody_midi_note_keys(midi_for_audio)
-    duration_scale = 1.0 - 0.48 * crisp
-    for instrument_index, instrument in enumerate(getattr(midi_for_audio, "instruments", [])):
-        is_drum = getattr(instrument, "is_drum", False)
-        if melody_only and is_drum:
-            instrument.notes = []
-            continue
-        adjusted_notes = []
-        for note_index, midi_note in enumerate(getattr(instrument, "notes", [])):
-            note_start = float(midi_note.start)
-            duration = max(0.02, float(midi_note.end) - note_start)
-            adjusted_duration = duration
-            if not is_drum:
-                is_melody_note = (instrument_index, note_index) in melody_keys
-                if melody_only and not is_melody_note:
-                    continue
-                if is_melody_note:
-                    midi_note.velocity = min(127, round(float(midi_note.velocity) * 1.22 + 24))
-                    new_duration = max(0.065, duration * (1.0 - 0.30 * crisp))
-                else:
-                    midi_note.velocity = max(1, round(float(midi_note.velocity) * 0.42))
-                    new_duration = max(0.045, duration * duration_scale)
-                adjusted_duration = min(duration, new_duration)
-            midi_note.start = note_start / tempo
-            midi_note.end = (note_start + adjusted_duration) / tempo
-            adjusted_notes.append(midi_note)
-        instrument.notes = adjusted_notes
+    midi_for_audio = prepare_midi_for_audio(midi_data, sharpness, tempo, bass)
 
     harmonic = 0.04 + 0.42 * crisp
 
@@ -1648,13 +1670,17 @@ def make_midi_audio_file(
     padded[: len(mono)] = mono
 
     stereo = np.column_stack((padded, padded))
+    stereo = apply_bass_shelf(np, stereo, bass, AUDIO_SAMPLE_RATE)
     samples = np.ascontiguousarray(stereo * 32767, dtype=np.int16)
 
     AUDIO_CACHE_DIR.mkdir(exist_ok=True)
     sharpness_pct = round(clamp_sharpness(sharpness) * 100)
     tempo_pct = round(tempo * 100)
-    mode_suffix = "melody-only" if melody_only else "melody"
-    output_path = AUDIO_CACHE_DIR / f"{source_path.stem}-synth-{mode_suffix}-sh{sharpness_pct}-t{tempo_pct}.wav"
+    bass_pct = round(clamp_bass(bass) * 100)
+    mode_suffix = "full"
+    output_path = AUDIO_CACHE_DIR / (
+        f"{source_path.stem}-synth-{mode_suffix}-sh{sharpness_pct}-t{tempo_pct}-b{bass_pct}.wav"
+    )
     with wave.open(str(output_path), "wb") as wav_file:
         wav_file.setnchannels(2)
         wav_file.setsampwidth(2)
@@ -1662,39 +1688,6 @@ def make_midi_audio_file(
         wav_file.writeframes(samples.tobytes())
 
     return AudioPlayer(path=output_path, duration=sample_count / AUDIO_SAMPLE_RATE)
-
-
-def make_midi_lullaby_audio_file(
-    midi_data: object,
-    source_path: Path,
-    loop_length: float,
-    sharpness: float,
-    tempo: float = 1.0,
-    melody_only: bool = False,
-) -> AudioPlayer | None:
-    """Render MIDI through the separate role-aware ``midi snd 2`` pipeline."""
-
-    try:
-        from midi_lullaby_renderer import render_midi_lullaby_audio
-    except ImportError as exc:
-        print(f"Could not load midi snd 2 renderer: {exc}", file=sys.stderr)
-        return None
-
-    try:
-        result = render_midi_lullaby_audio(
-            midi_data=midi_data,
-            source_path=source_path,
-            output_dir=AUDIO_CACHE_DIR,
-            loop_length=loop_length,
-            sharpness=sharpness,
-            tempo=tempo,
-            melody_only=melody_only,
-        )
-    except (RuntimeError, ValueError, OSError) as exc:
-        print(f"Could not render midi snd 2 audio: {exc}", file=sys.stderr)
-        return None
-
-    return AudioPlayer(path=result.output_path, duration=result.duration)
 
 
 def note_to_frequency(note: str, octave: int = 4) -> float:
@@ -1719,14 +1712,6 @@ def native_instrument_for_audio_mode(audio_mode: str) -> str:
     return "bells"
 
 
-def next_audio_mode(audio_mode: str) -> str:
-    try:
-        index = AUDIO_MODES.index(audio_mode)
-    except ValueError:
-        index = 0
-    return AUDIO_MODES[(index + 1) % len(AUDIO_MODES)]
-
-
 def audio_mode_button_label(audio_mode: str) -> str:
     return AUDIO_MODE_BUTTON_LABELS.get(audio_mode, audio_mode.upper())
 
@@ -1746,7 +1731,6 @@ def app_tone_profile(sharpness: float, instrument: str = "bells") -> tuple[float
     crisp = amount ** 1.35
     profiles = {
         "bells": (0.72, 0.34, 0.008, 0.004, 0.44, 0.30, 0.62),
-        "music_box": (0.50, 0.24, 0.010, 0.004, 0.26, 0.16, 0.78),
         "celesta": (0.64, 0.26, 0.018, 0.010, 0.36, 0.22, 0.48),
         "glockenspiel": (0.46, 0.22, 0.006, 0.003, 0.26, 0.18, 0.86),
         "harp": (0.76, 0.28, 0.012, 0.006, 0.46, 0.24, 0.32),
@@ -1793,15 +1777,7 @@ def make_app_tone_file(
     frequency = note_to_frequency(note, octave)
 
     phase = 2.0 * np.pi * frequency * timeline
-    if instrument == "music_box":
-        decay = np.exp(-timeline * 5.2)
-        tone = (
-            0.74 * np.sin(phase)
-            + harmonic * 0.72 * np.sin(phase * 2.01)
-            + harmonic * 0.38 * np.sin(phase * 3.02)
-            + harmonic * 0.16 * np.sin(phase * 5.0)
-        ) * decay
-    elif instrument == "celesta":
+    if instrument == "celesta":
         decay = np.exp(-timeline * 3.0)
         shimmer = 1.0 + 0.018 * np.sin(2.0 * np.pi * 5.4 * timeline)
         tone = (
@@ -1934,7 +1910,6 @@ def trigger_note(
     night: bool,
     ui: UIState | None = None,
     velocity: int = 96,
-    is_melody: bool = False,
     octave_states: dict[tuple[str, int], ZoneState] | None = None,
 ) -> None:
     strength = velocity_to_strength(velocity)
@@ -1944,17 +1919,13 @@ def trigger_note(
     pulse_response = 0.30 + 1.95 * bounce
     sustain_response = 0.70 - 0.26 * bounce
     pulse_floor = 0.64 - 0.58 * bounce
-    melody_lift = 1.22 if is_melody else 1.0
-    intensity = apply_brightness_settings(octave_to_intensity(octave, note, night) * strength * melody_lift, ui)
+    intensity = apply_brightness_settings(octave_to_intensity(octave, note, night) * strength, ui)
     state = states[note]
     state.pulse_attack_speed = 8.0 + 54.0 * bounce
     state.pulse_release_speed = 3.2 + 23.0 * bounce
     state.pulse_decay_speed = 4.0 + 20.0 * bounce
     state.sustain_decay_speed = 1.0 + 3.8 * bounce
     state.sustain_smooth_speed = 3.0 + 10.5 * bounce
-    if is_melody:
-        pulse_response *= 1.34
-        sustain_response *= 1.10
     state.target = max(state.target, intensity * sustain_response)
     state.pulse = min(state.pulse, intensity * pulse_floor)
     state.pulse_target = max(state.pulse_target, intensity * pulse_response)
@@ -2165,6 +2136,280 @@ def ring_note_angles(note: str) -> tuple[float, float]:
     return center_angle - sector / 2, center_angle + sector / 2
 
 
+def ring_layout_geometry(
+    screen_size: tuple[int, int],
+    ui: UIState | None,
+) -> tuple[pygame.Rect, tuple[int, int], float, float, float, float]:
+    """Return the shared ring geometry used by drawing and click hit-testing."""
+
+    width, height = screen_size
+    left_offset = sidebar_width(ui)
+    visual_rect = pygame.Rect(left_offset, 0, max(1, width - left_offset), height)
+    center = (
+        visual_rect.left + visual_rect.width // 2,
+        visual_rect.top + visual_rect.height // 2 - 2,
+    )
+    max_radius = max(80, min(visual_rect.width, visual_rect.height) * 0.44)
+    ring_gap = max(4, max_radius * 0.018)
+    inner_radius = max(34, max_radius * 0.22)
+    ring_width = max(12, (max_radius - inner_radius - ring_gap * (len(RING_OCTAVES) - 1)) / len(RING_OCTAVES))
+    return visual_rect, center, max_radius, ring_gap, inner_radius, ring_width
+
+
+def spiral_pitch_index(note: str, octave: int) -> int:
+    """Return a continuous chromatic index where B5 sits next to C6."""
+
+    clamped_octave = ring_octave(octave)
+    octave_index = RING_OCTAVES.index(clamped_octave)
+    return octave_index * len(NOTE_ORDER) + NOTE_MAP[note]["position"]
+
+
+def spiral_layout_geometry(
+    screen_size: tuple[int, int],
+    ui: UIState | None,
+) -> tuple[pygame.Rect, tuple[int, int], float, float, float, float]:
+    """Return geometry for a continuous octave spiral visualizer."""
+
+    visual_rect, center, max_radius, _ring_gap, inner_radius, _ring_width = ring_layout_geometry(screen_size, ui)
+    total_cells = len(RING_OCTAVES) * len(NOTE_ORDER)
+    start_radius = max(64.0, inner_radius * 1.18, max_radius * 0.26)
+    end_radius = max(start_radius + 80.0, max_radius * 0.91)
+    radius_step = (end_radius - start_radius) / max(1, total_cells - 1)
+    cell_radius = max(8.0, min(19.0, radius_step * 1.42))
+    return visual_rect, center, start_radius, radius_step, end_radius, cell_radius
+
+
+def spiral_cell_position(
+    note: str,
+    octave: int,
+    center: tuple[int, int],
+    start_radius: float,
+    radius_step: float,
+) -> tuple[tuple[int, int], float, float, int]:
+    """Map one note/octave cell onto the chromatic spiral path."""
+
+    pitch_index = spiral_pitch_index(note, octave)
+    angle = -math.pi / 2 + pitch_index * (math.tau / len(NOTE_ORDER))
+    radius = start_radius + pitch_index * radius_step
+    point = (
+        round(center[0] + math.cos(angle) * radius),
+        round(center[1] + math.sin(angle) * radius),
+    )
+    return point, angle, radius, pitch_index
+
+
+def spiral_cell_angles(note: str, octave: int, scale: float = 0.88) -> tuple[float, float]:
+    """Return the angular span for one semitone cell along the spiral."""
+
+    pitch_index = spiral_pitch_index(note, octave)
+    step = math.tau / len(NOTE_ORDER)
+    sector = step * scale
+    center_angle = -math.pi / 2 + pitch_index * step
+    return center_angle - sector / 2, center_angle + sector / 2
+
+
+def spiral_ring_cell_depth(radius_step: float) -> float:
+    """Choose a large readable cell depth while keeping octaves visually distinct."""
+
+    return max(18.0, min(36.0, radius_step * 9.4))
+
+
+def led_ring_layout_geometry(
+    screen_size: tuple[int, int],
+    ui: UIState | None,
+) -> tuple[pygame.Rect, tuple[int, int], float, float]:
+    """Return geometry for the note-even, 17-ring RGBW hardware preview."""
+
+    width, height = screen_size
+    left_offset = sidebar_width(ui)
+    visual_rect = pygame.Rect(left_offset, 0, max(1, width - left_offset), height)
+    center = (
+        visual_rect.left + visual_rect.width // 2,
+        visual_rect.top + visual_rect.height // 2 - 2,
+    )
+    max_radius = max(90, min(visual_rect.width, visual_rect.height) * 0.44)
+    first_note_radius = max(20, max_radius * 0.13)
+    ring_spacing = (max_radius - first_note_radius) / max(1, len(LED_RING_COUNTS) - 2)
+    return visual_rect, center, max_radius, ring_spacing
+
+
+def led_ring_radius(ring_index: int, max_radius: float, ring_spacing: float) -> float:
+    """Map physical LED ring index to screen radius."""
+
+    if ring_index <= 0:
+        return 0.0
+    first_note_radius = max(20, max_radius * 0.13)
+    return first_note_radius + (ring_index - 1) * ring_spacing
+
+
+def led2_layout_geometry(
+    screen_size: tuple[int, int],
+    ui: UIState | None,
+) -> tuple[pygame.Rect, tuple[int, int], float, float, float]:
+    """Return geometry for the simple 1 BPM + 60 note/octave LED preview."""
+
+    visual_rect, center, max_radius, ring_gap, inner_radius, ring_width = ring_layout_geometry(screen_size, ui)
+    cell_radius = inner_radius + ring_width * 0.54
+    ring_step = ring_width + ring_gap
+    return visual_rect, center, max_radius, cell_radius, ring_step
+
+
+def led_rings_for_octave(octave: int) -> tuple[int, ...]:
+    """Spread each visible octave across three physical note rings."""
+
+    octave = ring_octave(octave)
+    octave_index = RING_OCTAVES.index(octave)
+    start = round(octave_index * len(LED_NOTE_RING_INDICES) / len(RING_OCTAVES))
+    end = round((octave_index + 1) * len(LED_NOTE_RING_INDICES) / len(RING_OCTAVES))
+    rings = LED_NOTE_RING_INDICES[start:end]
+    if rings:
+        return rings
+    fallback = min(len(LED_NOTE_RING_INDICES) - 1, max(0, start))
+    return (LED_NOTE_RING_INDICES[fallback],)
+
+
+def led_octave_for_ring_index(ring_index: int) -> int | None:
+    """Return the octave band represented by a physical LED ring."""
+
+    for octave in RING_OCTAVES:
+        if ring_index in led_rings_for_octave(octave):
+            return octave
+    return None
+
+
+def note_from_visual_angle(dx: float, dy: float, require_sector: bool) -> str | None:
+    """Map a point angle to the same chromatic positions as the ring visualizer."""
+
+    step = math.tau / len(NOTE_ORDER)
+    sector_width = step * 0.92
+    normalized_angle = (math.atan2(dy, dx) + math.pi / 2) % math.tau
+    note_index = round(normalized_angle / step) % len(NOTE_ORDER)
+    if require_sector:
+        note_center = note_index * step
+        angle_delta = ((normalized_angle - note_center + math.pi) % math.tau) - math.pi
+        if abs(angle_delta) > sector_width / 2:
+            return None
+    return NOTE_ORDER[note_index]
+
+
+def visual_cell_at(
+    pos: tuple[int, int],
+    screen_size: tuple[int, int],
+    ui: UIState,
+) -> tuple[str, int] | None:
+    """Return the note and octave represented by a clicked visual cell."""
+
+    visual_rect, center, _, ring_gap, inner_radius, ring_width = ring_layout_geometry(screen_size, ui)
+    if not visual_rect.collidepoint(pos):
+        return None
+
+    if ui.visual_mode == "bars":
+        zone_width = visual_rect.width / len(NOTE_ORDER)
+        note_index = int((pos[0] - visual_rect.left) / max(1.0, zone_width))
+        note_index = max(0, min(len(NOTE_ORDER) - 1, note_index))
+        return NOTE_ORDER[note_index], 4
+
+    if ui.visual_mode == "spiral_ring":
+        _, spiral_center, start_radius, radius_step, _end_radius, cell_radius = spiral_layout_geometry(screen_size, ui)
+        cell_depth = spiral_ring_cell_depth(radius_step)
+        dx = pos[0] - spiral_center[0]
+        dy = pos[1] - spiral_center[1]
+        distance = math.hypot(dx, dy)
+        click_angle = math.atan2(dy, dx)
+        sector_half_width = (math.tau / len(NOTE_ORDER)) * 0.86 / 2
+        closest_cell: tuple[str, int] | None = None
+        closest_score = float("inf")
+        for octave in RING_OCTAVES:
+            for note in NOTE_ORDER:
+                _point, center_angle, radius, _index = spiral_cell_position(note, octave, spiral_center, start_radius, radius_step)
+                angle_delta = ((click_angle - center_angle + math.pi) % math.tau) - math.pi
+                radial_delta = abs(distance - radius)
+                if abs(angle_delta) <= sector_half_width and radial_delta <= cell_depth * 0.58:
+                    return note, octave
+                score = radial_delta + abs(angle_delta) * max(radius, 1.0)
+                if score < closest_score:
+                    closest_score = score
+                    closest_cell = (note, octave)
+        if closest_cell is None or closest_score > max(28.0, cell_depth * 1.95):
+            return None
+        return closest_cell
+
+    if ui.visual_mode == "spiral":
+        _, spiral_center, start_radius, radius_step, _end_radius, cell_radius = spiral_layout_geometry(screen_size, ui)
+        hit_radius = cell_radius
+        closest_cell: tuple[str, int] | None = None
+        closest_distance = float("inf")
+        for octave in RING_OCTAVES:
+            for note in NOTE_ORDER:
+                point, _angle, _radius, _index = spiral_cell_position(note, octave, spiral_center, start_radius, radius_step)
+                distance = math.hypot(pos[0] - point[0], pos[1] - point[1])
+                if distance < closest_distance:
+                    closest_distance = distance
+                    closest_cell = (note, octave)
+        if closest_cell is None or closest_distance > max(18.0, hit_radius * 1.85):
+            return None
+        return closest_cell
+
+    if ui.visual_mode == "led2":
+        _, led_center, _, first_radius, ring_step = led2_layout_geometry(screen_size, ui)
+        dx = pos[0] - led_center[0]
+        dy = pos[1] - led_center[1]
+        distance = math.hypot(dx, dy)
+        clicked_octave: int | None = None
+        nearest_delta = float("inf")
+        for octave_index, octave in enumerate(RING_OCTAVES):
+            radius = first_radius + octave_index * ring_step
+            delta = abs(distance - radius)
+            if delta < nearest_delta:
+                nearest_delta = delta
+                clicked_octave = octave
+        if clicked_octave is None or nearest_delta > max(16.0, ring_step * 0.26):
+            return None
+        note = note_from_visual_angle(dx, dy, require_sector=False)
+        if note is None:
+            return None
+        return note, clicked_octave
+
+    if ui.visual_mode == "leds":
+        _, led_center, max_radius, ring_spacing = led_ring_layout_geometry(screen_size, ui)
+        dx = pos[0] - led_center[0]
+        dy = pos[1] - led_center[1]
+        distance = math.hypot(dx, dy)
+        nearest_ring: int | None = None
+        nearest_delta = float("inf")
+        for ring_index in LED_NOTE_RING_INDICES:
+            radius = led_ring_radius(ring_index, max_radius, ring_spacing)
+            delta = abs(distance - radius)
+            if delta < nearest_delta:
+                nearest_delta = delta
+                nearest_ring = ring_index
+        if nearest_ring is None or nearest_delta > max(12.0, ring_spacing * 0.40):
+            return None
+        octave = led_octave_for_ring_index(nearest_ring)
+        note = note_from_visual_angle(dx, dy, require_sector=False)
+        if octave is None or note is None:
+            return None
+        return note, octave
+
+    dx = pos[0] - center[0]
+    dy = pos[1] - center[1]
+    distance = math.hypot(dx, dy)
+    clicked_octave: int | None = None
+    for octave_index, octave in enumerate(RING_OCTAVES):
+        ring_inner = inner_radius + octave_index * (ring_width + ring_gap)
+        ring_outer = ring_inner + ring_width
+        if ring_inner <= distance <= ring_outer:
+            clicked_octave = octave
+            break
+    if clicked_octave is None:
+        return None
+
+    note = note_from_visual_angle(dx, dy, require_sector=True)
+    if note is None:
+        return None
+    return note, clicked_octave
+
+
 def draw_ring_segment(
     surface: pygame.Surface,
     center: tuple[int, int],
@@ -2312,7 +2557,7 @@ def draw_metronome_bulb(
     active_midi: ActiveMidiPlayback | None,
     night: bool,
 ) -> None:
-    """Draw a soft yellow center well pulsing at the current song BPM."""
+    """Draw a soft white center well pulsing at the current song BPM."""
 
     bpm = active_midi.bpm * clamp_tempo(active_midi.tempo) if active_midi is not None else None
     elapsed = playback_elapsed(active_midi) if active_midi is not None else None
@@ -2320,15 +2565,15 @@ def draw_metronome_bulb(
     pulse = metronome_pulse_amount(elapsed, bpm, playing)
 
     well_radius = max(24, round(radius - 8))
-    glow_radius = round(well_radius * (1.82 + 0.28 * pulse))
-    warm = (255, 215, 86) if not night else (214, 169, 62)
-    hot = (255, 248, 202) if not night else (231, 204, 130)
-    ember = (92, 64, 24) if not night else (62, 45, 20)
-    base_glow = 0.34 if active_midi is not None else 0.10
-    glow_strength = max(0.0, min(1.0, base_glow + pulse * 0.46))
+    glow_radius = round(well_radius * (2.05 + 0.34 * pulse))
+    warm = (232, 246, 255) if not night else (168, 192, 210)
+    hot = (255, 255, 255) if not night else (228, 242, 255)
+    ember = (52, 64, 78) if not night else (28, 38, 50)
+    base_glow = 0.42 if active_midi is not None else 0.13
+    glow_strength = max(0.0, min(1.0, base_glow + pulse * 0.52))
 
     glow_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    for amount, alpha in ((1.0, 22), (0.70, 40), (0.45, 58)):
+    for amount, alpha in ((1.18, 16), (0.86, 30), (0.58, 52), (0.34, 72)):
         pygame.draw.circle(
             glow_surface,
             (*warm, round(alpha * glow_strength)),
@@ -2338,7 +2583,7 @@ def draw_metronome_bulb(
     screen.blit(glow_surface, (0, 0))
 
     shell = (10, 13, 20) if not night else (5, 8, 13)
-    shell_border = (50, 58, 76) if not night else (34, 42, 60)
+    shell_border = (62, 74, 92) if not night else (40, 52, 68)
     pygame.draw.circle(screen, shell, center, well_radius + 5)
     pygame.draw.circle(screen, shell_border, center, well_radius + 5, width=1)
 
@@ -2352,7 +2597,262 @@ def draw_metronome_bulb(
         max(5, round(core_radius * (0.40 + 0.06 * pulse))),
     )
     pygame.draw.circle(screen, hot, center, max(2, round(core_radius * 0.13)))
-    pygame.draw.circle(screen, (96, 84, 52), center, core_radius, width=1)
+    pygame.draw.circle(screen, (116, 130, 148) if not night else (76, 94, 112), center, core_radius, width=1)
+
+
+def draw_spiral_visualizer(
+    screen: pygame.Surface,
+    octave_states: dict[tuple[str, int], ZoneState],
+    night: bool,
+    ui: UIState | None,
+    active_midi: ActiveMidiPlayback | None = None,
+) -> None:
+    """Draw a chromatic LED-style spiral where every semitone stays adjacent."""
+
+    brightness = clamp_brightness(ui.brightness if ui is not None else 1.0)
+    _visual_rect, center, start_radius, radius_step, end_radius, cell_radius = spiral_layout_geometry(screen.get_size(), ui)
+    brightness_extra = max(0.0, brightness - 1.0)
+    glow_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+    trail_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+
+    board_radius = round(end_radius + cell_radius * 2.8)
+    pygame.draw.circle(screen, (7, 9, 14) if not night else (3, 5, 9), center, board_radius)
+
+    def cell_amount(note: str, octave: int) -> float:
+        state = octave_states.get((note, octave))
+        return visible_zone_intensity(state) if state is not None else 0.0
+
+    path_points: list[tuple[int, int]] = []
+    ordered_cells: list[tuple[str, int, tuple[int, int], float]] = []
+    for octave in RING_OCTAVES:
+        for note in NOTE_ORDER:
+            point, _angle, _radius, _index = spiral_cell_position(note, octave, center, start_radius, radius_step)
+            ordered_cells.append((note, octave, point, cell_amount(note, octave)))
+            path_points.append(point)
+
+    for segment_index in range(len(path_points) - 1):
+        note = ordered_cells[segment_index][0]
+        next_note = ordered_cells[segment_index + 1][0]
+        color = blend_color(NOTE_MAP[note]["color"], NOTE_MAP[next_note]["color"], 0.45)
+        pygame.draw.line(trail_surface, (*color, 18 if not night else 12), path_points[segment_index], path_points[segment_index + 1], 2)
+
+    for note in NOTE_ORDER:
+        base_color = soften_color_for_night(note, NOTE_MAP[note]["color"], night)
+        family_amount = max(cell_amount(note, octave) for octave in RING_OCTAVES)
+        family_points = [
+            spiral_cell_position(note, octave, center, start_radius, radius_step)[0]
+            for octave in RING_OCTAVES
+        ]
+        if len(family_points) > 1:
+            idle_alpha = 10 if not night else 7
+            active_alpha = round((26 + 34 * brightness_extra) * (family_amount ** 0.64))
+            pygame.draw.lines(trail_surface, (*base_color, idle_alpha + active_alpha), False, family_points, max(1, round(cell_radius * 0.34)))
+            if family_amount > 0.02:
+                pygame.draw.lines(
+                    glow_surface,
+                    (*base_color, round(42 * (family_amount ** 0.70))),
+                    False,
+                    family_points,
+                    max(3, round(cell_radius * 1.05)),
+                )
+
+    screen.blit(trail_surface, (0, 0))
+
+    for note, octave, point, amount in ordered_cells:
+        base_color = soften_color_for_night(note, NOTE_MAP[note]["color"], night)
+        family_amount = max(cell_amount(note, family_octave) for family_octave in RING_OCTAVES)
+        exact_amount = 0.0
+        if amount > 0.001:
+            exact_amount = max(0.0, min(1.0, (amount * (0.96 + brightness * 0.34)) ** 0.68))
+        family_visual = max(0.0, min(0.10, family_amount * 0.065))
+        visual_amount = max(family_visual, exact_amount)
+
+        if visual_amount > 0.015:
+            bloom = visual_amount ** 0.74
+            for radius_scale, alpha in ((4.1, 18), (2.7, 34), (1.55, 60)):
+                pygame.draw.circle(
+                    glow_surface,
+                    (*base_color, round(alpha * bloom)),
+                    point,
+                    max(1, round(cell_radius * radius_scale)),
+                )
+
+        idle_mix = 0.12 if not night else 0.075
+        fill = blend_color((12, 15, 22), base_color, idle_mix + visual_amount * 0.78)
+        if exact_amount > 0.05:
+            fill = blend_color(fill, (255, 248, 226), min(0.22, 0.04 + exact_amount * 0.16))
+        pygame.draw.circle(screen, fill, point, round(cell_radius))
+        border_mix = 0.18 + 0.52 * visual_amount
+        pygame.draw.circle(screen, blend_color((58, 66, 82), base_color, border_mix), point, round(cell_radius), width=1)
+        if exact_amount > 0.08:
+            hot_radius = max(2, round(cell_radius * (0.30 + 0.25 * exact_amount)))
+            pygame.draw.circle(screen, blend_color(base_color, (255, 255, 238), 0.56), point, hot_radius)
+
+    screen.blit(glow_surface, (0, 0))
+
+    text_muted = (132, 142, 164) if not night else (83, 94, 120)
+    text_primary = (204, 212, 228) if not night else (151, 161, 184)
+    for octave in RING_OCTAVES:
+        point, _angle, _radius, _index = spiral_cell_position("C", octave, center, start_radius, radius_step)
+        label = f"O{octave}"
+        draw_text(screen, label, (point[0] + round(cell_radius * 1.25), point[1] - 5), text_muted, scale=1, max_width=36)
+
+    label_radius = end_radius + cell_radius * 3.2
+    for note in NOTE_ORDER:
+        angle = -math.pi / 2 + NOTE_MAP[note]["position"] * (math.tau / len(NOTE_ORDER))
+        label = "/".join(NOTE_MAP[note]["labels"])
+        scale = 1 if note in ACCIDENTAL_NOTE_NAMES else 2
+        label_x = round(center[0] + math.cos(angle) * label_radius - text_width(label, scale) / 2)
+        label_y = round(center[1] + math.sin(angle) * label_radius - 5 * scale)
+        draw_text(screen, label, (label_x, label_y), text_primary, scale=scale, max_width=70)
+
+    draw_metronome_bulb(screen, center, start_radius * 0.66, active_midi, night)
+
+
+def draw_spiral_ring_cell(
+    surface: pygame.Surface,
+    center: tuple[int, int],
+    note: str,
+    octave: int,
+    start_radius: float,
+    radius_step: float,
+    cell_depth: float,
+    intensity: float,
+    night: bool,
+    brightness: float,
+) -> None:
+    """Draw one large ring-style cell on the continuous chromatic spiral."""
+
+    base_color = soften_color_for_night(note, NOTE_MAP[note]["color"], night)
+    brightness = clamp_brightness(brightness)
+    brightness_extra = max(0.0, brightness - 1.0)
+    visual_intensity = max(0.0, min(1.0, intensity * (0.68 + brightness * 0.16)))
+    glow_strength = max(0.0, min(1.0, visual_intensity * (1.0 + brightness_extra * 0.20)))
+    _point, _angle, radius, _index = spiral_cell_position(note, octave, center, start_radius, radius_step)
+    inner_radius = max(8.0, radius - cell_depth * 0.50)
+    outer_radius = radius + cell_depth * 0.50
+    start_angle, end_angle = spiral_cell_angles(note, octave, scale=0.86)
+    points = annular_sector_points(center, inner_radius, outer_radius, start_angle, end_angle, steps=20)
+    is_accidental = note in ACCIDENTAL_NOTE_NAMES
+    resting_alpha = 28 if not night else 20
+    resting_alpha += 8 if not is_accidental else 2
+
+    if glow_strength > 0.02:
+        for expand, alpha in ((cell_depth * 0.72, 10), (cell_depth * 0.42, 20), (cell_depth * 0.18, 34)):
+            glow_points = annular_sector_points(
+                center,
+                max(4.0, inner_radius - expand * 0.28),
+                outer_radius + expand,
+                start_angle - 0.006,
+                end_angle + 0.006,
+                steps=20,
+            )
+            pygame.draw.polygon(surface, (*base_color, round(alpha * glow_strength)), glow_points)
+
+    if glow_strength > 0.015:
+        active_amount = glow_strength ** 0.72
+        dim_color = blend_color(base_color, (10, 12, 18), 0.64 if not is_accidental else 0.72)
+        fill_color = blend_color(dim_color, base_color, 0.20 + 0.80 * active_amount)
+        if glow_strength > 0.72:
+            fill_color = blend_color(fill_color, (255, 248, 224), 0.08 * glow_strength)
+        fill_alpha = 255
+    else:
+        fill_color = base_color if not is_accidental else blend_color(base_color, (16, 18, 24), 0.18)
+        fill_alpha = resting_alpha
+    pygame.draw.polygon(surface, (*fill_color, fill_alpha), points)
+
+    if glow_strength > 0.10:
+        solid_points = annular_sector_points(
+            center,
+            inner_radius + max(1.0, cell_depth * 0.035),
+            outer_radius - max(1.0, cell_depth * 0.035),
+            start_angle + 0.010,
+            end_angle - 0.010,
+            steps=18,
+        )
+        pygame.draw.polygon(surface, (*blend_color(fill_color, (255, 248, 224), 0.04 + 0.08 * glow_strength), 255), solid_points)
+
+    border = (13, 17, 24, 110) if glow_strength > 0.08 else (86, 96, 120, 48)
+    pygame.draw.lines(surface, border, True, points, 1)
+
+
+def draw_spiral_ring_visualizer(
+    screen: pygame.Surface,
+    octave_states: dict[tuple[str, int], ZoneState],
+    night: bool,
+    ui: UIState | None,
+    active_midi: ActiveMidiPlayback | None = None,
+) -> None:
+    """Draw large filled cells in a continuous chromatic spiral."""
+
+    brightness = clamp_brightness(ui.brightness if ui is not None else 1.0)
+    _visual_rect, center, start_radius, radius_step, end_radius, _cell_radius = spiral_layout_geometry(screen.get_size(), ui)
+    cell_depth = spiral_ring_cell_depth(radius_step)
+    board_radius = round(end_radius + cell_depth * 1.42)
+    screen_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+    trail_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+    pygame.draw.circle(screen, (7, 9, 14) if not night else (3, 5, 9), center, board_radius)
+
+    def cell_amount(note: str, octave: int) -> float:
+        state = octave_states.get((note, octave))
+        return visible_zone_intensity(state) if state is not None else 0.0
+
+    path_points: list[tuple[int, int]] = []
+    for octave in RING_OCTAVES:
+        for note in NOTE_ORDER:
+            path_points.append(spiral_cell_position(note, octave, center, start_radius, radius_step)[0])
+    for start, end in zip(path_points, path_points[1:]):
+        pygame.draw.line(trail_surface, (120, 130, 156, 20 if not night else 13), start, end, max(1, round(cell_depth * 0.08)))
+
+    for note in NOTE_ORDER:
+        base_color = soften_color_for_night(note, NOTE_MAP[note]["color"], night)
+        family_amount = max(cell_amount(note, octave) for octave in RING_OCTAVES)
+        family_points = [
+            spiral_cell_position(note, octave, center, start_radius, radius_step)[0]
+            for octave in RING_OCTAVES
+        ]
+        pygame.draw.lines(
+            trail_surface,
+            (*base_color, 10 + round(30 * (family_amount ** 0.64))),
+            False,
+            family_points,
+            max(1, round(cell_depth * 0.20)),
+        )
+
+    screen.blit(trail_surface, (0, 0))
+
+    for octave in RING_OCTAVES:
+        for note in NOTE_ORDER:
+            draw_spiral_ring_cell(
+                screen_surface,
+                center,
+                note,
+                octave,
+                start_radius,
+                radius_step,
+                cell_depth,
+                cell_amount(note, octave),
+                night,
+                brightness,
+            )
+    screen.blit(screen_surface, (0, 0))
+
+    text_muted = (132, 142, 164) if not night else (83, 94, 120)
+    text_primary = (204, 212, 228) if not night else (151, 161, 184)
+    for octave in RING_OCTAVES:
+        point, _angle, _radius, _index = spiral_cell_position("C", octave, center, start_radius, radius_step)
+        draw_text(screen, f"O{octave}", (point[0] + round(cell_depth * 0.35), point[1] - 5), text_muted, scale=1, max_width=36)
+
+    label_radius = end_radius + cell_depth * 1.62
+    for note in NOTE_ORDER:
+        angle = -math.pi / 2 + NOTE_MAP[note]["position"] * (math.tau / len(NOTE_ORDER))
+        label = "/".join(NOTE_MAP[note]["labels"])
+        scale = 1 if note in ACCIDENTAL_NOTE_NAMES else 2
+        label_x = round(center[0] + math.cos(angle) * label_radius - text_width(label, scale) / 2)
+        label_y = round(center[1] + math.sin(angle) * label_radius - 5 * scale)
+        draw_text(screen, label, (label_x, label_y), text_primary, scale=scale, max_width=70)
+
+    draw_metronome_bulb(screen, center, start_radius * 0.66, active_midi, night)
 
 
 def draw_ring_visualizer(
@@ -2364,18 +2864,8 @@ def draw_ring_visualizer(
 ) -> None:
     """Draw chromatic note sectors with lower octaves inside and higher outside."""
 
-    width, height = screen.get_size()
-    left_offset = sidebar_width(ui)
-    visual_rect = pygame.Rect(left_offset, 0, max(1, width - left_offset), height)
     brightness = ui.brightness if ui is not None else 1.0
-    center = (
-        visual_rect.left + visual_rect.width // 2,
-        visual_rect.top + visual_rect.height // 2 - 2,
-    )
-    max_radius = max(80, min(visual_rect.width, visual_rect.height) * 0.44)
-    ring_gap = max(4, max_radius * 0.018)
-    inner_radius = max(34, max_radius * 0.22)
-    ring_width = max(12, (max_radius - inner_radius - ring_gap * (len(RING_OCTAVES) - 1)) / len(RING_OCTAVES))
+    _, center, max_radius, ring_gap, inner_radius, ring_width = ring_layout_geometry(screen.get_size(), ui)
 
     family_underlay_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
     glow_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
@@ -2458,6 +2948,394 @@ def draw_ring_visualizer(
         draw_text(screen, label, (label_x, label_y), text_primary, scale=scale, max_width=70)
 
     draw_metronome_bulb(screen, center, inner_radius, active_midi, night)
+
+
+def draw_led_package(
+    screen: pygame.Surface,
+    glow_surface: pygame.Surface | None,
+    center: tuple[int, int],
+    size: int,
+    color: tuple[int, int, int],
+    intensity: float,
+    night: bool,
+) -> None:
+    """Draw one RGBW package from the LED hardware preview."""
+
+    intensity = max(0.0, min(1.0, intensity))
+    resting_glow = 0.030 if not night else 0.020
+    glow_amount = max(intensity, resting_glow)
+    active_amount = max(0.0, min(1.0, intensity))
+    is_idle = intensity <= 0.015
+    if glow_surface is not None and is_idle:
+        # Idle LEDs get a tiny color halo so the note regions are visible
+        # before they are struck, without becoming filled wedges.
+        for radius, alpha in ((size * 1.55, 1), (size * 1.00, 2)):
+            pygame.draw.circle(
+                glow_surface,
+                (*color, alpha if not night else 1),
+                center,
+                max(1, round(radius)),
+            )
+    elif glow_surface is not None and glow_amount > 0.015:
+        # Real LEDs bloom with a bright core and a long, low-alpha falloff.
+        # Many faint rings look softer than a few large filled circles.
+        bloom = glow_amount ** 0.95
+        max_radius = size * (1.18 + 1.08 * glow_amount)
+        max_alpha = 230 if not night else 150
+        steps = 14
+        for step in range(steps, 0, -1):
+            edge = step / steps
+            radius = max(1, round(max_radius * edge))
+            falloff = (1.0 - edge) ** 2.15
+            alpha = round((1 + max_alpha * falloff) * bloom)
+            if alpha <= 0:
+                continue
+            glow_color = blend_color(color, (255, 248, 224), 0.12 + 0.58 * (1.0 - edge) * glow_amount)
+            pygame.draw.circle(
+                glow_surface,
+                (*glow_color, min(230, alpha)),
+                center,
+                radius,
+            )
+
+    if is_idle:
+        package_base = (112, 121, 119) if not night else (54, 61, 63)
+    else:
+        package_base = (198, 197, 184) if not night else (126, 129, 122)
+    powered = active_amount ** 0.60
+    package_mix = 0.028 if is_idle else 0.105 + 0.55 * powered
+    package_lit = blend_color(package_base, color, package_mix)
+    package_rect = pygame.Rect(0, 0, size, size)
+    package_rect.center = center
+    pygame.draw.rect(screen, package_lit, package_rect, border_radius=max(2, size // 4))
+    border_color = (37, 43, 43) if is_idle else (56, 59, 55)
+    pygame.draw.rect(screen, border_color, package_rect, width=1, border_radius=max(2, size // 4))
+
+    if is_idle:
+        pad_color = (112, 112, 103) if not night else (68, 72, 70)
+    else:
+        pad_color = (216, 181, 104) if not night else (154, 126, 75)
+    pad_width = max(1, size // 5)
+    pygame.draw.rect(
+        screen,
+        pad_color,
+        pygame.Rect(package_rect.left + 1, package_rect.centery - pad_width // 2, max(1, size // 4), pad_width),
+        border_radius=1,
+    )
+    pygame.draw.rect(
+        screen,
+        pad_color,
+        pygame.Rect(package_rect.right - max(1, size // 4) - 1, package_rect.centery - pad_width // 2, max(1, size // 4), pad_width),
+        border_radius=1,
+    )
+
+    diode_size = max(2, round(size * (0.34 + 0.24 * powered)))
+    diode_rect = pygame.Rect(0, 0, diode_size, diode_size)
+    diode_rect.center = center
+    if is_idle:
+        diode_base = (154, 164, 158) if not night else (83, 91, 88)
+    else:
+        diode_base = (238, 232, 204) if not night else (174, 166, 135)
+    diode_mix = 0.045 if is_idle else 0.135 + 0.78 * powered
+    diode_color = blend_color(diode_base, color, diode_mix)
+    pygame.draw.rect(screen, diode_color, diode_rect, border_radius=max(1, diode_size // 3))
+    if intensity > 0.06:
+        hot_rect = diode_rect.inflate(-max(1, diode_size // 3), -max(1, diode_size // 3))
+        pygame.draw.rect(
+            screen,
+            blend_color(color, (255, 250, 224), 0.62 + 0.28 * active_amount),
+            hot_rect,
+            border_radius=2,
+        )
+        sparkle_radius = max(1, round(size * (0.11 + 0.07 * active_amount)))
+        pygame.draw.circle(
+            screen,
+            blend_color(color, (255, 255, 238), 0.84),
+            (center[0] - max(1, size // 8), center[1] - max(1, size // 8)),
+            sparkle_radius,
+        )
+
+
+def draw_led_metronome_pixel(
+    screen: pygame.Surface,
+    glow_surface: pygame.Surface | None,
+    center: tuple[int, int],
+    size: int,
+    active_midi: ActiveMidiPlayback | None,
+    night: bool,
+) -> None:
+    """Draw one physical LED that belongs to the BPM pulse group."""
+
+    bpm = active_midi.bpm * clamp_tempo(active_midi.tempo) if active_midi is not None else None
+    elapsed = playback_elapsed(active_midi) if active_midi is not None else None
+    playing = active_midi is not None and not active_midi.paused
+    pulse = metronome_pulse_amount(elapsed, bpm, playing)
+    warm = (232, 246, 255) if not night else (168, 192, 210)
+    intensity = 0.20 + 0.80 * pulse if active_midi is not None else 0.12
+    draw_led_package(screen, glow_surface, center, size, warm, intensity, night)
+
+
+def draw_led_note_region_wash(
+    surface: pygame.Surface,
+    center: tuple[int, int],
+    max_radius: float,
+    ring_spacing: float,
+    octave_states: dict[tuple[str, int], ZoneState],
+    night: bool,
+) -> None:
+    """Draw a faint always-on color map behind the hardware LED pixels."""
+
+    first_note_ring = LED_NOTE_RING_INDICES[0] if LED_NOTE_RING_INDICES else 1
+    inner_radius = max(8.0, led_ring_radius(first_note_ring, max_radius, ring_spacing) - ring_spacing * 0.62)
+    outer_radius = max_radius + ring_spacing * 0.42
+    separator_inner = inner_radius + ring_spacing * 0.15
+    separator_outer = outer_radius - ring_spacing * 0.10
+    resting_alpha = 1 if not night else 1
+    separator_alpha = 4 if not night else 3
+
+    for note in NOTE_ORDER:
+        base_color = soften_color_for_night(note, NOTE_MAP[note]["color"], night)
+        family_intensity = max(
+            visible_zone_intensity(octave_states.get((note, octave)))
+            for octave in RING_OCTAVES
+        )
+        start_angle, end_angle = ring_note_angles(note)
+        active_amount = min(1.0, family_intensity)
+        if active_amount > 0.02:
+            active_alpha = round((14 if not night else 9) + (28 if not night else 18) * (active_amount ** 0.70))
+            for expand, alpha_scale in (
+                (ring_spacing * 1.15, 0.32),
+                (ring_spacing * 0.55, 0.58),
+                (0.0, 0.92),
+            ):
+                glow_points = annular_sector_points(
+                    center,
+                    max(4.0, inner_radius - expand * 0.18),
+                    outer_radius + expand,
+                    start_angle + 0.008,
+                    end_angle - 0.008,
+                    steps=28,
+                )
+                pygame.draw.polygon(surface, (*base_color, round(active_alpha * alpha_scale)), glow_points)
+
+        points = annular_sector_points(
+            center,
+            inner_radius,
+            outer_radius,
+            start_angle + 0.014,
+            end_angle - 0.014,
+            steps=28,
+        )
+        alpha = resting_alpha + round(5 * (active_amount ** 0.70))
+        pygame.draw.polygon(surface, (*base_color, alpha), points)
+
+        # A tiny centerline tint helps each region read without becoming a
+        # filled wedge.
+        mid_angle = (start_angle + end_angle) / 2
+        start = (
+            round(center[0] + math.cos(mid_angle) * separator_inner),
+            round(center[1] + math.sin(mid_angle) * separator_inner),
+        )
+        end = (
+            round(center[0] + math.cos(mid_angle) * separator_outer),
+            round(center[1] + math.sin(mid_angle) * separator_outer),
+        )
+        pygame.draw.line(surface, (*base_color, round(separator_alpha * 0.25)), start, end, 1)
+
+    for boundary_index in range(len(NOTE_ORDER)):
+        boundary_angle = -math.pi / 2 + (boundary_index + 0.5) * (math.tau / len(NOTE_ORDER))
+        start = (
+            round(center[0] + math.cos(boundary_angle) * separator_inner),
+            round(center[1] + math.sin(boundary_angle) * separator_inner),
+        )
+        end = (
+            round(center[0] + math.cos(boundary_angle) * separator_outer),
+            round(center[1] + math.sin(boundary_angle) * separator_outer),
+        )
+        pygame.draw.line(surface, (188, 198, 216, separator_alpha), start, end, 1)
+
+
+def draw_led_ring_visualizer(
+    screen: pygame.Surface,
+    octave_states: dict[tuple[str, int], ZoneState],
+    night: bool,
+    ui: UIState | None,
+    active_midi: ActiveMidiPlayback | None = None,
+) -> None:
+    """Draw a note-even, 17-ring SK6812-style hardware preview."""
+
+    brightness = clamp_brightness(ui.brightness if ui is not None else 1.0)
+    _, center, max_radius, ring_spacing = led_ring_layout_geometry(screen.get_size(), ui)
+    glow_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+
+    board_color = (7, 8, 9) if not night else (3, 4, 6)
+    trace_color = (24, 28, 25) if not night else (16, 19, 18)
+    pygame.draw.circle(screen, board_color, center, round(max_radius + ring_spacing * 0.50))
+
+    region_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+    draw_led_note_region_wash(region_surface, center, max_radius, ring_spacing, octave_states, night)
+    screen.blit(region_surface, (0, 0))
+
+    for ring_index in range(1, len(LED_RING_COUNTS)):
+        radius = led_ring_radius(ring_index, max_radius, ring_spacing)
+        pygame.draw.circle(screen, trace_color, center, round(radius), width=1)
+
+    label_radius = max_radius + 22
+    text_primary = (204, 212, 228) if not night else (151, 161, 184)
+    for note in NOTE_ORDER:
+        start_angle, end_angle = ring_note_angles(note)
+        angle = (start_angle + end_angle) / 2
+        label = "/".join(NOTE_MAP[note]["labels"])
+        scale = 1 if note in ACCIDENTAL_NOTE_NAMES else 2
+        label_x = round(center[0] + math.cos(angle) * label_radius - text_width(label, scale) / 2)
+        label_y = round(center[1] + math.sin(angle) * label_radius - 5 * scale)
+        draw_text(screen, label, (label_x, label_y), text_primary, scale=scale, max_width=70)
+
+    pixel_specs: list[tuple[tuple[int, int], int, tuple[int, int, int], float]] = []
+    center_size = max(9, round(ring_spacing * 0.36))
+    pixel_specs.append((center, center_size, (232, 246, 255) if not night else (168, 192, 210), -1.0))
+
+    for ring_index, led_count in enumerate(LED_RING_COUNTS):
+        if ring_index == 0:
+            continue
+        radius = led_ring_radius(ring_index, max_radius, ring_spacing)
+        circumference_slot = math.tau * radius / max(1, led_count)
+        led_size = max(5, min(15, round(min(ring_spacing * 0.42, circumference_slot * 0.46))))
+
+        if ring_index in LED_BPM_RING_INDICES:
+            for led_index in range(led_count):
+                angle = -math.pi / 2 + led_index * math.tau / led_count
+                x = round(center[0] + math.cos(angle) * radius)
+                y = round(center[1] + math.sin(angle) * radius)
+                pixel_specs.append(((x, y), led_size, (232, 246, 255) if not night else (168, 192, 210), -1.0))
+            continue
+
+        octave = led_octave_for_ring_index(ring_index)
+        for led_index in range(led_count):
+            angle = -math.pi / 2 + led_index * math.tau / led_count
+            x = round(center[0] + math.cos(angle) * radius)
+            y = round(center[1] + math.sin(angle) * radius)
+            note = note_from_visual_angle(math.cos(angle), math.sin(angle), require_sector=False)
+            if note is None or octave is None:
+                pixel_specs.append(((x, y), led_size, (180, 182, 174), 0.0))
+                continue
+            exact = visible_zone_intensity(octave_states.get((note, octave)))
+            family = max(visible_zone_intensity(octave_states.get((note, family_octave))) for family_octave in RING_OCTAVES)
+            base_color = soften_color_for_night(note, NOTE_MAP[note]["color"], night)
+            family_visual = max(0.0, min(0.014, family * 0.010))
+            exact_visual = 0.0
+            if exact > 0.001:
+                hit_scale = 1.12 + brightness * 0.46
+                exact_visual = max(0.0, min(1.0, (exact * hit_scale) ** 0.72))
+            visual_intensity = max(family_visual, exact_visual)
+            pixel_specs.append(((x, y), led_size, base_color, visual_intensity))
+
+    for pixel_center, pixel_size, color, intensity in pixel_specs:
+        if intensity < 0:
+            draw_led_metronome_pixel(screen, glow_surface, pixel_center, pixel_size, active_midi, night)
+        else:
+            draw_led_package(screen, glow_surface, pixel_center, pixel_size, color, intensity, night)
+
+    screen.blit(glow_surface, (0, 0))
+    for pixel_center, pixel_size, color, intensity in pixel_specs:
+        if intensity < 0:
+            draw_led_metronome_pixel(screen, None, pixel_center, pixel_size, active_midi, night)
+        else:
+            draw_led_package(screen, None, pixel_center, pixel_size, color, intensity, night)
+
+
+def draw_led2_visualizer(
+    screen: pygame.Surface,
+    octave_states: dict[tuple[str, int], ZoneState],
+    night: bool,
+    ui: UIState | None,
+    active_midi: ActiveMidiPlayback | None = None,
+) -> None:
+    """Draw a simplified hardware preview: 1 white BPM LED + 60 note LEDs."""
+
+    brightness = clamp_brightness(ui.brightness if ui is not None else 1.0)
+    _, center, max_radius, first_radius, ring_step = led2_layout_geometry(screen.get_size(), ui)
+    glow_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+    board_color = (7, 8, 9) if not night else (3, 4, 6)
+    trace_color = (24, 28, 25) if not night else (16, 19, 18)
+    pygame.draw.circle(screen, board_color, center, round(max_radius + ring_step * 0.26))
+
+    region_surface = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
+    ring_spacing = max(4.0, ring_step)
+    inner_radius = max(8.0, first_radius - ring_step * 0.44)
+    outer_radius = first_radius + (len(RING_OCTAVES) - 1) * ring_step + ring_step * 0.44
+    for note in NOTE_ORDER:
+        base_color = soften_color_for_night(note, NOTE_MAP[note]["color"], night)
+        family = max(visible_zone_intensity(octave_states.get((note, octave))) for octave in RING_OCTAVES)
+        start_angle, end_angle = ring_note_angles(note)
+        alpha = 1 + round(5 * (family ** 0.70))
+        if family > 0.02:
+            active_alpha = round((14 if not night else 9) + (28 if not night else 18) * (family ** 0.70))
+            glow_points = annular_sector_points(
+                center,
+                max(4.0, inner_radius - ring_spacing * 0.12),
+                outer_radius + ring_spacing * 0.18,
+                start_angle + 0.008,
+                end_angle - 0.008,
+                steps=28,
+            )
+            pygame.draw.polygon(region_surface, (*base_color, round(active_alpha * 0.72)), glow_points)
+        points = annular_sector_points(center, inner_radius, outer_radius, start_angle + 0.014, end_angle - 0.014, steps=28)
+        pygame.draw.polygon(region_surface, (*base_color, alpha), points)
+    screen.blit(region_surface, (0, 0))
+
+    for octave_index, _octave in enumerate(RING_OCTAVES):
+        radius = first_radius + octave_index * ring_step
+        pygame.draw.circle(screen, trace_color, center, round(radius), width=1)
+
+    label_radius = outer_radius + 24
+    text_primary = (204, 212, 228) if not night else (151, 161, 184)
+    for note in NOTE_ORDER:
+        start_angle, end_angle = ring_note_angles(note)
+        angle = (start_angle + end_angle) / 2
+        label = "/".join(NOTE_MAP[note]["labels"])
+        scale = 1 if note in ACCIDENTAL_NOTE_NAMES else 2
+        label_x = round(center[0] + math.cos(angle) * label_radius - text_width(label, scale) / 2)
+        label_y = round(center[1] + math.sin(angle) * label_radius - 5 * scale)
+        draw_text(screen, label, (label_x, label_y), text_primary, scale=scale, max_width=70)
+
+    muted = (132, 142, 164)
+    for octave_index, octave in enumerate(RING_OCTAVES):
+        radius = first_radius + octave_index * ring_step
+        draw_text(screen, f"O{octave}", (round(center[0] - 12), round(center[1] - radius - 4)), muted, scale=1)
+
+    pixel_specs: list[tuple[tuple[int, int], int, tuple[int, int, int], float]] = []
+    bpm_size = max(18, round(ring_step * 0.38))
+    pixel_specs.append((center, bpm_size, (245, 246, 238) if not night else (198, 202, 196), -1.0))
+    led_size = max(10, min(24, round(ring_step * 0.34)))
+    for octave_index, octave in enumerate(RING_OCTAVES):
+        radius = first_radius + octave_index * ring_step
+        for note in NOTE_ORDER:
+            angle = -math.pi / 2 + NOTE_MAP[note]["position"] * math.tau / len(NOTE_ORDER)
+            x = round(center[0] + math.cos(angle) * radius)
+            y = round(center[1] + math.sin(angle) * radius)
+            exact = visible_zone_intensity(octave_states.get((note, octave)))
+            family = max(visible_zone_intensity(octave_states.get((note, family_octave))) for family_octave in RING_OCTAVES)
+            family_visual = max(0.0, min(0.014, family * 0.010))
+            exact_visual = 0.0
+            if exact > 0.001:
+                hit_scale = 1.12 + brightness * 0.46
+                exact_visual = max(0.0, min(1.0, (exact * hit_scale) ** 0.72))
+            pixel_specs.append(((x, y), led_size, soften_color_for_night(note, NOTE_MAP[note]["color"], night), max(family_visual, exact_visual)))
+
+    for pixel_center, pixel_size, color, intensity in pixel_specs:
+        if intensity < 0:
+            draw_led_metronome_pixel(screen, glow_surface, pixel_center, pixel_size, active_midi, night)
+        else:
+            draw_led_package(screen, glow_surface, pixel_center, pixel_size, color, intensity, night)
+    screen.blit(glow_surface, (0, 0))
+    for pixel_center, pixel_size, color, intensity in pixel_specs:
+        if intensity < 0:
+            draw_led_metronome_pixel(screen, None, pixel_center, pixel_size, active_midi, night)
+        else:
+            draw_led_package(screen, None, pixel_center, pixel_size, color, intensity, night)
+
+    draw_text(screen, f"{LED2_TOTAL_COUNT} RGBW", (center[0] - 44, round(center[1] + outer_radius * 0.58)), muted, scale=1, max_width=100)
 
 
 def draw_note_label(screen: pygame.Surface, note: str, center: tuple[int, int]) -> None:
@@ -2633,42 +3511,51 @@ def draw_text_button(
     )
 
 
-def draw_audio_picker(
+def draw_setting_slider(
     screen: pygame.Surface,
     ui: UIState,
-    anchor_rect: pygame.Rect,
+    action: str,
+    label: str,
+    value_label: str,
+    amount: float,
+    y: int,
+    fill_color: tuple[int, int, int],
     night: bool,
-) -> None:
-    """Draw the small MIDI renderer picker under the audio button."""
+    text_muted: tuple[int, int, int],
+    text_primary: tuple[int, int, int],
+) -> pygame.Rect:
+    """Draw a compact polished sidebar slider and register its hit target."""
 
-    if not ui.audio_picker_open:
-        return
+    amount = max(0.0, min(1.0, amount))
+    track_rect = pygame.Rect(18, y + 20, 252, 8)
+    hit_rect = track_rect.inflate(12, 20)
+    ui.button_rects[action] = hit_rect
 
-    picker_width = 128
-    row_height = 22
-    picker_rect = pygame.Rect(anchor_rect.left, anchor_rect.bottom + 4, picker_width, row_height * len(AUDIO_MODES) + 8)
-    fill = (18, 23, 34) if not night else (9, 12, 20)
-    border = (91, 101, 124) if not night else (63, 72, 94)
-    pygame.draw.rect(screen, fill, picker_rect, border_radius=8)
-    pygame.draw.rect(screen, border, picker_rect, width=1, border_radius=8)
+    draw_text(screen, label, (18, y), text_muted, scale=1, max_width=170)
+    draw_text(screen, value_label, (226, y), text_primary, scale=1, max_width=70)
 
-    y = picker_rect.top + 4
-    for audio_mode in AUDIO_MODES:
-        row_rect = pygame.Rect(picker_rect.left + 4, y, picker_rect.width - 8, row_height)
-        ui.button_rects[f"audio_choice_{audio_mode}"] = row_rect
-        active = ui.audio_mode == audio_mode
-        if active:
-            pygame.draw.rect(screen, (54, 68, 92), row_rect, border_radius=6)
-        label = audio_mode_button_label(audio_mode)
-        draw_text(
-            screen,
-            label,
-            (row_rect.left + 8, row_rect.top + 8),
-            (220, 226, 239) if active else (164, 174, 194),
-            scale=1,
-            max_width=row_rect.width - 16,
-        )
-        y += row_height
+    shell = track_rect.inflate(5, 5)
+    shell_color = (17, 21, 31) if not night else (9, 13, 21)
+    track_color = (47, 54, 68) if not night else (25, 31, 44)
+    border_color = (76, 86, 108) if not night else (45, 54, 72)
+    pygame.draw.rect(screen, shell_color, shell, border_radius=8)
+    pygame.draw.rect(screen, border_color, shell, width=1, border_radius=8)
+    pygame.draw.rect(screen, track_color, track_rect, border_radius=4)
+
+    fill_rect = track_rect.copy()
+    fill_rect.width = max(2, round(track_rect.width * amount))
+    glow_surface = pygame.Surface((fill_rect.width + 18, track_rect.height + 18), pygame.SRCALPHA)
+    pygame.draw.rect(glow_surface, (*fill_color, 44 if not night else 30), glow_surface.get_rect(), border_radius=10)
+    screen.blit(glow_surface, (fill_rect.left - 9, fill_rect.top - 9))
+    pygame.draw.rect(screen, fill_color, fill_rect, border_radius=4)
+
+    knob_x = track_rect.left + round(track_rect.width * amount)
+    knob_shadow = (8, 11, 18) if not night else (2, 4, 8)
+    knob_color = (244, 246, 240) if not night else (216, 214, 190)
+    pygame.draw.circle(screen, knob_shadow, (knob_x + 1, track_rect.centery + 1), 9)
+    pygame.draw.circle(screen, knob_color, (knob_x, track_rect.centery), 8)
+    pygame.draw.circle(screen, fill_color, (knob_x, track_rect.centery), 8, 2)
+    return hit_rect
 
 
 def draw_caret(
@@ -2909,15 +3796,12 @@ def draw_sidebar(
         max_width=130,
     )
     debugger_rect = pygame.Rect(146, controls_y + 36, 34, 20)
-    melody_rect = pygame.Rect(184, controls_y + 36, 34, 20)
-    auto_rect = pygame.Rect(222, controls_y + 36, 42, 20)
-    clear_rect = pygame.Rect(268, controls_y + 36, 34, 20)
+    auto_rect = pygame.Rect(184, controls_y + 36, 42, 20)
+    clear_rect = pygame.Rect(230, controls_y + 36, 34, 20)
     ui.button_rects["music_debugger"] = debugger_rect
-    ui.button_rects["melody_only"] = melody_rect
     ui.button_rects["auto"] = auto_rect
     ui.button_rects["clear"] = clear_rect
     draw_text_button(screen, debugger_rect, "DBG", ui.music_debugger_open, night)
-    draw_text_button(screen, melody_rect, "MEL", ui.melody_only, night)
     draw_text_button(screen, auto_rect, "AUTO", ui.autoplay, night)
     draw_text_button(screen, clear_rect, "CLR", False, night)
 
@@ -2925,114 +3809,87 @@ def draw_sidebar(
     mode_rect = pygame.Rect(14, mode_y, 54, 26)
     visual_rect = pygame.Rect(76, mode_y, 58, 26)
     audio_rect = pygame.Rect(142, mode_y, 86, 26)
-    import_rect = pygame.Rect(236, mode_y, 66, 26)
     ui.button_rects["mode"] = mode_rect
     ui.button_rects["visual_mode"] = visual_rect
     ui.button_rects["audio_mode"] = audio_rect
-    ui.button_rects["import_panel"] = import_rect
     draw_text_button(screen, mode_rect, "KEYS" if ui.input_mode == "keyboard" else "MIDI", ui.input_mode == "keyboard", night)
-    draw_text_button(screen, visual_rect, "RING" if ui.visual_mode == "rings" else "BARS", ui.visual_mode == "rings", night)
-    draw_text_button(screen, audio_rect, audio_mode_button_label(ui.audio_mode), ui.audio_mode == "midi2", night)
-    draw_text_button(screen, import_rect, "IMP", ui.import_panel_open, night)
+    draw_text_button(screen, visual_rect, visual_mode_button_label(ui.visual_mode), ui.visual_mode != "bars", night)
+    draw_text_button(screen, audio_rect, audio_mode_button_label(ui.audio_mode), False, night)
 
-    setting_gap = 50
-    slider_offset = 25
-    slider_width = 264
-    slider_height = 10
-
-    bright_y = 150
-    draw_text(screen, "BRIGHTNESS", (14, bright_y), text_muted, scale=2)
-    draw_text(
+    slider_y = 150
+    slider_gap = 38
+    draw_setting_slider(
         screen,
+        ui,
+        "brightness_slider",
+        "BRIGHTNESS",
         f"{round(ui.brightness * 100)}%",
-        (230, bright_y + 1),
+        brightness_to_slider_amount(ui.brightness),
+        slider_y,
+        (245, 222, 126) if not night else (184, 154, 78),
+        night,
+        text_muted,
         text_primary,
-        scale=1,
-        max_width=60,
     )
-    slider_rect = pygame.Rect(14, bright_y + slider_offset, slider_width, slider_height)
-    slider_hit_rect = slider_rect.inflate(0, 12)
-    ui.button_rects["brightness_slider"] = slider_hit_rect
-    slider_amount = brightness_to_slider_amount(ui.brightness)
-    track_color = (39, 45, 58) if not night else (25, 31, 44)
-    fill_color = (245, 222, 126) if not night else (184, 154, 78)
-    knob_color = (247, 244, 214) if not night else (213, 201, 158)
-    pygame.draw.rect(screen, track_color, slider_rect, border_radius=5)
-    fill_rect = slider_rect.copy()
-    fill_rect.width = max(10, round(slider_rect.width * slider_amount))
-    pygame.draw.rect(screen, fill_color, fill_rect, border_radius=5)
-    knob_x = slider_rect.left + round(slider_rect.width * slider_amount)
-    pygame.draw.circle(screen, knob_color, (knob_x, slider_rect.centery), 7)
-    pygame.draw.circle(screen, (88, 94, 108), (knob_x, slider_rect.centery), 7, 1)
-
-    sensitivity_y = bright_y + setting_gap
-    draw_text(screen, "SENSITIVITY", (14, sensitivity_y), text_muted, scale=2)
-    draw_text(
+    slider_y += slider_gap
+    draw_setting_slider(
         screen,
+        ui,
+        "sensitivity_slider",
+        "SENSITIVITY",
         f"{round(ui.sensitivity * 100)}%",
-        (230, sensitivity_y + 1),
+        sensitivity_to_slider_amount(ui.sensitivity),
+        slider_y,
+        (129, 172, 235) if not night else (94, 124, 174),
+        night,
+        text_muted,
         text_primary,
-        scale=1,
-        max_width=60,
     )
-    sensitivity_rect = pygame.Rect(14, sensitivity_y + slider_offset, slider_width, slider_height)
-    sensitivity_hit_rect = sensitivity_rect.inflate(0, 12)
-    ui.button_rects["sensitivity_slider"] = sensitivity_hit_rect
-    sensitivity_amount = sensitivity_to_slider_amount(ui.sensitivity)
-    pygame.draw.rect(screen, track_color, sensitivity_rect, border_radius=5)
-    sensitivity_fill_rect = sensitivity_rect.copy()
-    sensitivity_fill_rect.width = max(10, round(sensitivity_rect.width * sensitivity_amount))
-    pygame.draw.rect(screen, (129, 172, 235) if not night else (94, 124, 174), sensitivity_fill_rect, border_radius=5)
-    sensitivity_knob_x = sensitivity_rect.left + round(sensitivity_rect.width * sensitivity_amount)
-    pygame.draw.circle(screen, knob_color, (sensitivity_knob_x, sensitivity_rect.centery), 7)
-    pygame.draw.circle(screen, (88, 94, 108), (sensitivity_knob_x, sensitivity_rect.centery), 7, 1)
-
-    sharpness_y = sensitivity_y + setting_gap
-    draw_text(screen, "SHARPNESS", (14, sharpness_y), text_muted, scale=2)
-    draw_text(
+    slider_y += slider_gap
+    draw_setting_slider(
         screen,
+        ui,
+        "sharpness_slider",
+        "SHARPNESS",
         f"{round(ui.tone_sharpness * 100)}%",
-        (230, sharpness_y + 1),
+        sharpness_to_slider_amount(ui.tone_sharpness),
+        slider_y,
+        (156, 224, 202) if not night else (92, 156, 142),
+        night,
+        text_muted,
         text_primary,
-        scale=1,
-        max_width=60,
     )
-    sharpness_rect = pygame.Rect(14, sharpness_y + slider_offset, slider_width, slider_height)
-    sharpness_hit_rect = sharpness_rect.inflate(0, 12)
-    ui.button_rects["sharpness_slider"] = sharpness_hit_rect
-    sharpness_amount_value = sharpness_to_slider_amount(ui.tone_sharpness)
-    pygame.draw.rect(screen, track_color, sharpness_rect, border_radius=5)
-    sharpness_fill_rect = sharpness_rect.copy()
-    sharpness_fill_rect.width = max(10, round(sharpness_rect.width * sharpness_amount_value))
-    pygame.draw.rect(screen, (156, 224, 202) if not night else (92, 156, 142), sharpness_fill_rect, border_radius=5)
-    sharpness_knob_x = sharpness_rect.left + round(sharpness_rect.width * sharpness_amount_value)
-    pygame.draw.circle(screen, knob_color, (sharpness_knob_x, sharpness_rect.centery), 7)
-    pygame.draw.circle(screen, (88, 94, 108), (sharpness_knob_x, sharpness_rect.centery), 7, 1)
-
-    tempo_y = sharpness_y + setting_gap
-    draw_text(screen, "TEMPO", (14, tempo_y), text_muted, scale=2)
-    draw_text(
+    slider_y += slider_gap
+    draw_setting_slider(
         screen,
+        ui,
+        "tempo_slider",
+        "TEMPO",
         f"{round(ui.tempo * 100)}%",
-        (230, tempo_y + 1),
+        tempo_to_slider_amount(ui.tempo),
+        slider_y,
+        (213, 159, 245) if not night else (133, 93, 166),
+        night,
+        text_muted,
         text_primary,
-        scale=1,
-        max_width=60,
     )
-    tempo_rect = pygame.Rect(14, tempo_y + slider_offset, slider_width, slider_height)
-    tempo_hit_rect = tempo_rect.inflate(0, 12)
-    ui.button_rects["tempo_slider"] = tempo_hit_rect
-    tempo_amount_value = tempo_to_slider_amount(ui.tempo)
-    pygame.draw.rect(screen, track_color, tempo_rect, border_radius=5)
-    tempo_fill_rect = tempo_rect.copy()
-    tempo_fill_rect.width = max(10, round(tempo_rect.width * tempo_amount_value))
-    pygame.draw.rect(screen, (213, 159, 245) if not night else (133, 93, 166), tempo_fill_rect, border_radius=5)
-    tempo_knob_x = tempo_rect.left + round(tempo_rect.width * tempo_amount_value)
-    pygame.draw.circle(screen, knob_color, (tempo_knob_x, tempo_rect.centery), 7)
-    pygame.draw.circle(screen, (88, 94, 108), (tempo_knob_x, tempo_rect.centery), 7, 1)
+    slider_y += slider_gap
+    draw_setting_slider(
+        screen,
+        ui,
+        "bass_slider",
+        "BASS",
+        f"{round(ui.bass * 100)}%",
+        bass_to_slider_amount(ui.bass),
+        slider_y,
+        (116, 202, 255) if not night else (73, 135, 184),
+        night,
+        text_muted,
+        text_primary,
+    )
 
     mouse_pos = pygame.mouse.get_pos()
-    playlist_header_y = tempo_y + 51
+    playlist_header_y = slider_y + 43
     ui.playlist_area_top = playlist_header_y
     playlist_header_rect = pygame.Rect(12, playlist_header_y - 5, width - 70, 30)
     ui.button_rects["toggle_playlists"] = playlist_header_rect
@@ -3246,8 +4103,6 @@ def draw_sidebar(
         pygame.draw.rect(screen, (129, 172, 235), drag_rect, width=1, border_radius=7)
         draw_text(screen, ui.dragging_library_label, (drag_rect.left + 8, drag_rect.top + 8), text_primary, scale=1, max_width=drag_rect.width - 16)
 
-    draw_audio_picker(screen, ui, audio_rect, night)
-
     if ui.pending_delete_playlist_index is not None and 0 <= ui.pending_delete_playlist_index < len(library.playlists):
         dialog_rect = pygame.Rect(22, 188, width - 44, 94)
         pygame.draw.rect(screen, (18, 23, 33), dialog_rect, border_radius=8)
@@ -3290,191 +4145,6 @@ def draw_sidebar(
         ui.button_rects["confirm_track_yes"] = yes_rect
         draw_text_button(screen, no_rect, "KEEP", False, night)
         draw_text_button(screen, yes_rect, "DELETE", False, night)
-
-
-def metric_text(value: object, decimals: int = 1) -> str:
-    try:
-        return f"{float(value):.{decimals}f}"
-    except (TypeError, ValueError):
-        return "0"
-
-
-def draw_import_panel(
-    screen: pygame.Surface,
-    library: PlaylistLibrary,
-    ui: UIState,
-    active_midi: ActiveMidiPlayback | None,
-    night: bool,
-) -> None:
-    """Draw YouTube import and pending review controls."""
-
-    if not ui.import_panel_open:
-        return
-
-    width, height = screen.get_size()
-    left = sidebar_width(ui) + 18
-    panel_rect = pygame.Rect(left, 24, max(360, width - left - 24), height - 62)
-    fill = (13, 18, 28) if not night else (7, 10, 17)
-    border = (79, 91, 116)
-    text_primary = (220, 226, 239)
-    text_muted = (139, 150, 173)
-    highlight = (42, 56, 78)
-    pygame.draw.rect(screen, fill, panel_rect, border_radius=8)
-    pygame.draw.rect(screen, border, panel_rect, width=1, border_radius=8)
-
-    close_rect = pygame.Rect(panel_rect.right - 34, panel_rect.top + 10, 22, 22)
-    ui.button_rects["import_close"] = close_rect
-    pygame.draw.line(screen, text_muted, (close_rect.left + 6, close_rect.top + 6), (close_rect.right - 6, close_rect.bottom - 6), 2)
-    pygame.draw.line(screen, text_muted, (close_rect.right - 6, close_rect.top + 6), (close_rect.left + 6, close_rect.bottom - 6), 2)
-
-    draw_text(screen, "YOUTUBE IMPORT", (panel_rect.left + 18, panel_rect.top + 16), text_primary, scale=2)
-    status = ui.import_error or ui.import_status or "Search, convert, then approve one MIDI candidate"
-    draw_text(screen, status, (panel_rect.left + 18, panel_rect.top + 45), text_muted, scale=1, max_width=panel_rect.width - 60)
-
-    tab_y = panel_rect.top + 70
-    search_tab = pygame.Rect(panel_rect.left + 18, tab_y, 80, 24)
-    review_tab = pygame.Rect(panel_rect.left + 104, tab_y, 86, 24)
-    ui.button_rects["import_tab_search"] = search_tab
-    ui.button_rects["import_tab_review"] = review_tab
-    draw_text_button(screen, search_tab, "SEARCH", ui.import_tab == "search", night)
-    draw_text_button(screen, review_tab, "REVIEW", ui.import_tab == "review", night)
-
-    if ui.import_tab == "search":
-        draw_import_search_tab(screen, panel_rect, ui, night)
-    else:
-        draw_import_review_tab(screen, panel_rect, library, ui, active_midi, night)
-
-
-def draw_import_search_tab(screen: pygame.Surface, panel_rect: pygame.Rect, ui: UIState, night: bool) -> None:
-    text_primary = (220, 226, 239)
-    text_muted = (139, 150, 173)
-    row_fill = (20, 26, 38)
-    selected_fill = (42, 56, 78)
-
-    y = panel_rect.top + 106
-    search_rect = pygame.Rect(panel_rect.left + 18, y, min(420, panel_rect.width - 150), 28)
-    go_rect = pygame.Rect(search_rect.right + 10, y, 70, 28)
-    stems_rect = pygame.Rect(go_rect.right + 12, y, 104, 28)
-    bass_rect = pygame.Rect(stems_rect.right + 10, y, 96, 28)
-    ui.button_rects["youtube_search_field"] = search_rect
-    ui.button_rects["youtube_search_go"] = go_rect
-    ui.button_rects["youtube_use_stems"] = stems_rect
-    ui.button_rects["youtube_include_bass"] = bass_rect
-    pygame.draw.rect(screen, (25, 31, 43), search_rect, border_radius=7)
-    pygame.draw.rect(screen, (73, 82, 101), search_rect, width=1, border_radius=7)
-    label = ui.import_search if ui.import_search else "SEARCH YOUTUBE"
-    draw_text(screen, label, (search_rect.left + 8, search_rect.top + 10), text_primary if ui.import_search else text_muted, scale=1, max_width=search_rect.width - 16)
-    if ui.import_search_active and (pygame.time.get_ticks() // 500) % 2 == 0:
-        cursor_x = search_rect.left + 8 + min(text_width(ui.import_search, scale=1), search_rect.width - 20)
-        pygame.draw.line(screen, text_primary, (cursor_x + 2, search_rect.top + 7), (cursor_x + 2, search_rect.bottom - 7), 1)
-    draw_text_button(screen, go_rect, "SEARCH", False, night)
-    draw_text_button(screen, stems_rect, "STEMS ON" if ui.import_use_stems else "STEMS OFF", ui.import_use_stems, night)
-    draw_text_button(screen, bass_rect, "BASS ON" if ui.import_include_bass else "BASS OFF", ui.import_include_bass, night)
-
-    y += 42
-    for index, result in enumerate(ui.import_results[:10]):
-        row_rect = pygame.Rect(panel_rect.left + 18, y, panel_rect.width - 36, 58)
-        ui.button_rects[f"youtube_result_{index}"] = row_rect
-        pygame.draw.rect(screen, selected_fill if index == ui.selected_youtube_index else row_fill, row_rect, border_radius=7)
-        title = result.get("title", "Untitled")
-        channel = result.get("channel_title") or result.get("channelTitle", "")
-        duration = result.get("duration", "")
-        draw_text(screen, title, (row_rect.left + 10, row_rect.top + 8), text_primary, scale=1, max_width=row_rect.width - 220)
-        draw_text(screen, f"{channel}  {duration}", (row_rect.left + 10, row_rect.top + 27), text_muted, scale=1, max_width=row_rect.width - 230)
-        draw_text(screen, result.get("video_url", ""), (row_rect.left + 10, row_rect.top + 44), text_muted, scale=1, max_width=row_rect.width - 230)
-        convert_rect = pygame.Rect(row_rect.right - 104, row_rect.top + 10, 94, 26)
-        select_rect = pygame.Rect(convert_rect.left - 86, row_rect.top + 10, 78, 26)
-        ui.button_rects[f"youtube_select_{index}"] = select_rect
-        ui.button_rects[f"youtube_convert_{index}"] = convert_rect
-        draw_text_button(screen, select_rect, "SELECT", index == ui.selected_youtube_index, night)
-        draw_text_button(screen, convert_rect, "CONVERT", False, night)
-        y += 64
-
-
-def draw_import_review_tab(
-    screen: pygame.Surface,
-    panel_rect: pygame.Rect,
-    library: PlaylistLibrary,
-    ui: UIState,
-    active_midi: ActiveMidiPlayback | None,
-    night: bool,
-) -> None:
-    text_primary = (220, 226, 239)
-    text_muted = (139, 150, 173)
-    row_fill = (20, 26, 38)
-    selected_fill = (42, 56, 78)
-
-    refresh_rect = pygame.Rect(panel_rect.left + 18, panel_rect.top + 106, 76, 26)
-    add_rect = pygame.Rect(refresh_rect.right + 10, refresh_rect.top, 118, 26)
-    reject_rect = pygame.Rect(add_rect.right + 10, refresh_rect.top, 104, 26)
-    ui.button_rects["review_refresh"] = refresh_rect
-    ui.button_rects["review_add_to_playlist"] = add_rect
-    ui.button_rects["review_reject_import"] = reject_rect
-    draw_text_button(screen, refresh_rect, "REFRESH", False, night)
-    draw_text_button(screen, add_rect, "ADD PLAY" if ui.review_add_to_playlist else "NO PLAY", ui.review_add_to_playlist, night)
-    draw_text_button(screen, reject_rect, "REJECT ALL", False, night)
-
-    if not ui.review_imports:
-        draw_text(screen, "NO PENDING IMPORTS", (panel_rect.left + 18, panel_rect.top + 154), text_muted, scale=2)
-        return
-
-    ui.selected_review_index = max(0, min(ui.selected_review_index, len(ui.review_imports) - 1))
-    left_column = pygame.Rect(panel_rect.left + 18, panel_rect.top + 144, min(230, panel_rect.width // 3), panel_rect.height - 164)
-    for index, item in enumerate(ui.review_imports[:8]):
-        summary = item.get("summary", {})
-        metadata = summary.get("youtube_metadata", {}) if isinstance(summary, dict) else {}
-        row_rect = pygame.Rect(left_column.left, left_column.top + index * 44, left_column.width, 38)
-        ui.button_rects[f"review_import_{index}"] = row_rect
-        pygame.draw.rect(screen, selected_fill if index == ui.selected_review_index else row_fill, row_rect, border_radius=7)
-        title = metadata.get("title") if isinstance(metadata, dict) else ""
-        status = summary.get("status", "Pending") if isinstance(summary, dict) else "Pending"
-        draw_text(screen, title or Path(str(item.get("import_dir", ""))).name, (row_rect.left + 8, row_rect.top + 7), text_primary, scale=1, max_width=row_rect.width - 16)
-        draw_text(screen, str(status), (row_rect.left + 8, row_rect.top + 24), text_muted, scale=1, max_width=row_rect.width - 16)
-
-    selected_item = ui.review_imports[ui.selected_review_index]
-    summary = selected_item.get("summary", {})
-    metadata = summary.get("youtube_metadata", {}) if isinstance(summary, dict) else {}
-    candidates = summary.get("candidates", []) if isinstance(summary, dict) else []
-    visible_candidates = [
-        candidate
-        for candidate in candidates
-        if isinstance(candidate, dict) and not candidate.get("rejected")
-    ]
-    detail_left = left_column.right + 18
-    draw_text(screen, str(metadata.get("title", "Pending Review")), (detail_left, panel_rect.top + 146), text_primary, scale=1, max_width=panel_rect.right - detail_left - 20)
-    draw_text(screen, str(metadata.get("channel_title") or metadata.get("channelTitle") or ""), (detail_left, panel_rect.top + 166), text_muted, scale=1, max_width=panel_rect.right - detail_left - 20)
-    draw_text(screen, str(metadata.get("video_url") or metadata.get("webpage_url") or ""), (detail_left, panel_rect.top + 186), text_muted, scale=1, max_width=panel_rect.right - detail_left - 20)
-
-    y = panel_rect.top + 216
-    if not visible_candidates:
-        draw_text(screen, "NO MIDI CANDIDATES YET", (detail_left, y), text_muted, scale=1)
-        return
-
-    for index, candidate in enumerate(visible_candidates[:7]):
-        row_rect = pygame.Rect(detail_left, y, panel_rect.right - detail_left - 18, 54)
-        ui.button_rects[f"review_candidate_{index}"] = row_rect
-        pygame.draw.rect(screen, selected_fill if index == ui.selected_candidate_index else row_fill, row_rect, border_radius=7)
-        filename = str(candidate.get("candidate_filename", "candidate.mid"))
-        score = metric_text(candidate.get("lullaby_suitability_score", 0))
-        notes = candidate.get("total_notes", 0)
-        nps = metric_text(candidate.get("notes_per_second", 0), 2)
-        pitch_range = candidate.get("pitch_range", 0)
-        warnings = ", ".join(candidate.get("warnings", [])[:3]) if isinstance(candidate.get("warnings", []), list) else ""
-        draw_text(screen, f"{filename}  SCORE {score}", (row_rect.left + 8, row_rect.top + 7), text_primary, scale=1, max_width=row_rect.width - 210)
-        draw_text(screen, f"NOTES {notes}  N/S {nps}  RANGE {pitch_range}  {warnings}", (row_rect.left + 8, row_rect.top + 26), text_muted, scale=1, max_width=row_rect.width - 210)
-        preview_rect = pygame.Rect(row_rect.right - 198, row_rect.top + 13, 48, 26)
-        visualize_rect = pygame.Rect(row_rect.right - 146, row_rect.top + 13, 42, 26)
-        approve_rect = pygame.Rect(row_rect.right - 100, row_rect.top + 13, 42, 26)
-        reject_candidate_rect = pygame.Rect(row_rect.right - 54, row_rect.top + 13, 42, 26)
-        ui.button_rects[f"review_preview_{index}"] = preview_rect
-        ui.button_rects[f"review_visualize_{index}"] = visualize_rect
-        ui.button_rects[f"review_approve_{index}"] = approve_rect
-        ui.button_rects[f"review_reject_candidate_{index}"] = reject_candidate_rect
-        draw_text_button(screen, preview_rect, "PREV", False, night)
-        draw_text_button(screen, visualize_rect, "VIS", active_midi is not None and active_midi.source_path == Path(str(candidate.get("candidate_path", ""))), night)
-        draw_text_button(screen, approve_rect, "OK", False, night)
-        draw_text_button(screen, reject_candidate_rect, "SKIP", False, night)
-        y += 60
 
 
 def draw_drop_hint(screen: pygame.Surface, night: bool) -> None:
@@ -3603,6 +4273,14 @@ def draw_frame(
     selected_visual_mode = ui.visual_mode if ui is not None else visual_mode
     if selected_visual_mode == "rings":
         draw_ring_visualizer(screen, octave_states, night, ui, active_midi)
+    elif selected_visual_mode == "spiral_ring":
+        draw_spiral_ring_visualizer(screen, octave_states, night, ui, active_midi)
+    elif selected_visual_mode == "spiral":
+        draw_spiral_visualizer(screen, octave_states, night, ui, active_midi)
+    elif selected_visual_mode == "leds":
+        draw_led_ring_visualizer(screen, octave_states, night, ui, active_midi)
+    elif selected_visual_mode == "led2":
+        draw_led2_visualizer(screen, octave_states, night, ui, active_midi)
     else:
         for index, note in enumerate(NOTE_ORDER):
             left = left_offset + round(index * zone_width)
@@ -3612,15 +4290,8 @@ def draw_frame(
             if index > 0:
                 pygame.draw.line(screen, DIVIDER_COLOR, (left, 0), (left, height), 1)
 
-    if active_midi is not None and "/imports/pending/" in str(active_midi.source_path):
-        badge_rect = pygame.Rect(left_offset + 18, 14, 118, 24)
-        pygame.draw.rect(screen, (22, 29, 42), badge_rect, border_radius=7)
-        pygame.draw.rect(screen, (245, 222, 126), badge_rect, width=1, border_radius=7)
-        draw_text(screen, "PENDING REVIEW", (badge_rect.left + 8, badge_rect.top + 9), (245, 222, 126), scale=1)
-
     if library is not None and ui is not None:
         draw_sidebar(screen, library, ui, active_midi, night)
-        draw_import_panel(screen, library, ui, active_midi, night)
     draw_song_progress_bar(screen, active_midi, ui, night)
     pygame.display.flip()
 
@@ -3650,7 +4321,6 @@ def update_demo_mode(
             night,
             ui,
             event.velocity,
-            event.is_melody,
             octave_states,
         )
     return slot
@@ -3665,7 +4335,6 @@ def update_midi_mode(
     last_playback_time: float | None,
     night: bool,
     ui: UIState | None = None,
-    melody_only: bool = False,
     octave_states: dict[tuple[str, int], ZoneState] | None = None,
 ) -> tuple[int, float | None, bool, list[VisualNoteEvent]]:
     triggered_events: list[VisualNoteEvent] = []
@@ -3680,18 +4349,16 @@ def update_midi_mode(
 
     while next_index < len(events) and events[next_index].start <= playback_time:
         event = events[next_index]
-        if not melody_only or event.is_melody:
-            trigger_note(
-                states,
-                event.note,
-                event.octave,
-                night,
-                ui,
-                event.velocity,
-                event.is_melody,
-                octave_states,
-            )
-            triggered_events.append(event)
+        trigger_note(
+            states,
+            event.note,
+            event.octave,
+            night,
+            ui,
+            event.velocity,
+            octave_states,
+        )
+        triggered_events.append(event)
         next_index += 1
 
     return next_index, playback_time, False, triggered_events
@@ -3718,7 +4385,7 @@ def handle_keyboard_mode(
     sharpness = ui.tone_sharpness if ui is not None else 1.0
     instrument = native_instrument_for_audio_mode(ui.audio_mode if ui is not None else "bells")
     for note in current_pressed:
-        trigger_note(states, note, 4, night, ui, 112, False, octave_states)
+        trigger_note(states, note, 4, night, ui, 112, octave_states)
         if note not in previously_pressed:
             key = tone_cache_key(note, 4, night, sharpness, instrument)
             if key not in tones:
@@ -3738,17 +4405,15 @@ def play_midi_app_tones(
     sharpness: float,
     audio_mode: str,
 ) -> None:
-    """Play clear native tones, favoring the likely melody in dense moments."""
+    """Play clear native tones for the strongest current MIDI hit."""
 
     if not events:
         return
 
-    melody_candidates = [event for event in events if event.is_melody]
-    selectable_events = melody_candidates or events
-    melody_event = max(
-        selectable_events,
+    selected_event = max(
+        events,
         key=lambda event: (
-            event.is_melody,
+            event.velocity,
             event.octave,
             NOTE_MAP[event.note]["pitch_class"],
         ),
@@ -3756,12 +4421,12 @@ def play_midi_app_tones(
     instrument = native_instrument_for_audio_mode(audio_mode)
     amount = sharpness_amount(sharpness)
     volume = APP_TONE_VOLUME * (0.82 if night else 1.0) * (1.0 - 0.22 * amount)
-    octave = app_tone_octave(melody_event.octave)
-    key = tone_cache_key(melody_event.note, octave, night, sharpness, instrument)
+    octave = app_tone_octave(selected_event.octave)
+    key = tone_cache_key(selected_event.note, octave, night, sharpness, instrument)
     if key not in tone_bank:
         duration, attack, release, harmonic = app_tone_profile(sharpness, instrument)
         tone = make_app_tone_file(
-            melody_event.note,
+            selected_event.note,
             octave,
             night,
             duration,
@@ -3789,7 +4454,7 @@ def warm_app_tone_cache(
     sharpness: float,
     audio_mode: str,
 ) -> None:
-    """Pre-render likely melody tones so app-tone playback starts cleanly."""
+    """Pre-render note tones so app-tone playback starts cleanly."""
 
     instrument = native_instrument_for_audio_mode(audio_mode)
     amount = sharpness_amount(sharpness)
@@ -3812,6 +4477,39 @@ def warm_app_tone_cache(
             )
             if tone is not None:
                 tone_bank[key] = tone
+
+
+def play_cell_tone(
+    note: str,
+    octave: int,
+    tone_bank: dict[tuple[str, int, bool, int, str], AudioPlayer],
+    night: bool,
+    sharpness: float,
+    audio_mode: str,
+) -> None:
+    """Play a short pad tone for a clicked visual cell without touching song audio."""
+
+    instrument = native_instrument_for_audio_mode(audio_mode)
+    tone_octave = app_tone_octave(octave)
+    key = tone_cache_key(note, tone_octave, night, sharpness, instrument)
+    if key not in tone_bank:
+        duration, attack, release, harmonic = app_tone_profile(sharpness, instrument)
+        tone = make_app_tone_file(
+            note,
+            tone_octave,
+            night,
+            duration,
+            attack,
+            release,
+            harmonic,
+            APP_TONE_VOLUME * (0.84 if night else 1.0),
+            instrument,
+        )
+        if tone is not None:
+            tone_bank[key] = tone
+    tone = tone_bank.get(key)
+    if tone is not None:
+        tone.start()
 
 
 def reset_states(states: dict[str, ZoneState]) -> None:
@@ -3904,7 +4602,7 @@ def start_midi_playback(
     audio_mode: str,
     sharpness: float = 1.0,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    bass: float = 1.0,
 ) -> ActiveMidiPlayback:
     """Load a MIDI file, restart visual state, and begin optional audio."""
 
@@ -3918,24 +4616,15 @@ def start_midi_playback(
 
     audio_player = None
     if not no_audio:
-        if audio_mode == "midi2":
-            audio_player = make_midi_lullaby_audio_file(
-                midi_result.midi_data,
-                path,
-                midi_result.length + DEMO_REST_SECONDS,
-                sharpness,
-                tempo,
-                melody_only,
-            )
-        else:
-            audio_player = make_midi_audio_file(
-                midi_result.midi_data,
-                path,
-                midi_result.length + DEMO_REST_SECONDS,
-                sharpness,
-                tempo,
-                melody_only,
-            )
+        audio_player = make_midi_audio_file(
+            midi_result.midi_data,
+            path,
+            midi_result.length + DEMO_REST_SECONDS,
+            sharpness,
+            tempo,
+            audio_mode,
+            bass,
+        )
 
     playback = ActiveMidiPlayback(
         source_path=path,
@@ -3945,7 +4634,6 @@ def start_midi_playback(
         audio_player=audio_player,
         tempo=clamp_tempo(tempo),
         bpm=midi_result.bpm,
-        melody_only=melody_only,
     )
     if playback.audio_player is not None:
         playback.audio_player.start()
@@ -3963,7 +4651,7 @@ def start_playlist_item(
     audio_mode: str,
     sharpness: float = 1.0,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    bass: float = 1.0,
 ) -> ActiveMidiPlayback | None:
     """Start a playlist item by index."""
 
@@ -3978,7 +4666,7 @@ def start_playlist_item(
         audio_mode,
         sharpness,
         tempo,
-        melody_only,
+        bass,
     )
     playlist.current_index = index
     update_playlist_caption(playlist, playback)
@@ -4005,11 +4693,11 @@ def start_library_item(
     audio_mode: str,
     sharpness: float = 1.0,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    bass: float = 1.0,
 ) -> ActiveMidiPlayback | None:
     """Start a library item without adding it to a playlist."""
 
-    return start_midi_playback(path, states, previous_playback, no_audio, audio_mode, sharpness, tempo, melody_only)
+    return start_midi_playback(path, states, previous_playback, no_audio, audio_mode, sharpness, tempo, bass)
 
 
 def play_or_resume_selected_item(
@@ -4036,7 +4724,7 @@ def play_or_resume_selected_item(
             ui.audio_mode,
             ui.tone_sharpness,
             ui.tempo,
-            ui.melody_only,
+            ui.bass,
         )
 
     selected_playlist_path = playlist_current_path(playlist)
@@ -4057,7 +4745,7 @@ def play_or_resume_selected_item(
         ui.audio_mode,
         ui.tone_sharpness,
         ui.tempo,
-        ui.melody_only,
+        ui.bass,
     )
 
 
@@ -4089,7 +4777,7 @@ def start_next_playlist_item(
     audio_mode: str,
     sharpness: float = 1.0,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    bass: float = 1.0,
 ) -> ActiveMidiPlayback | None:
     """Advance to the next queued MIDI file, or stop at the end."""
 
@@ -4105,7 +4793,7 @@ def start_next_playlist_item(
                 audio_mode,
                 sharpness,
                 tempo,
-                melody_only,
+                bass,
             )
         except (FileNotFoundError, RuntimeError, ValueError) as exc:
             print(f"Skipping playlist item: {exc}", file=sys.stderr)
@@ -4126,7 +4814,7 @@ def start_previous_playlist_item(
     audio_mode: str,
     sharpness: float = 1.0,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    bass: float = 1.0,
 ) -> ActiveMidiPlayback | None:
     """Move back one playlist item, or restart the current first item."""
 
@@ -4146,7 +4834,7 @@ def start_previous_playlist_item(
             audio_mode,
             sharpness,
             tempo,
-            melody_only,
+            bass,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"Could not start previous playlist item: {exc}", file=sys.stderr)
@@ -4162,7 +4850,7 @@ def restart_playlist_item(
     audio_mode: str,
     sharpness: float = 1.0,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    bass: float = 1.0,
 ) -> ActiveMidiPlayback | None:
     """Restart the current item, or start the first queued item."""
 
@@ -4180,7 +4868,7 @@ def restart_playlist_item(
             audio_mode,
             sharpness,
             tempo,
-            melody_only,
+            bass,
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"Could not restart playlist item: {exc}", file=sys.stderr)
@@ -4196,7 +4884,7 @@ def play_or_resume_playlist_item(
     audio_mode: str,
     sharpness: float = 1.0,
     tempo: float = 1.0,
-    melody_only: bool = False,
+    bass: float = 1.0,
 ) -> ActiveMidiPlayback | None:
     """Start the selected song, or resume it when paused."""
 
@@ -4211,7 +4899,7 @@ def play_or_resume_playlist_item(
             audio_mode,
             sharpness,
             tempo,
-            melody_only,
+            bass,
         )
     return active_midi
 
@@ -4319,7 +5007,7 @@ def refresh_midi_sound_settings(
     active_midi: ActiveMidiPlayback | None,
     sharpness: float,
     tempo: float,
-    melody_only: bool,
+    bass: float,
     no_audio: bool,
     audio_mode: str = "midi",
 ) -> None:
@@ -4329,7 +5017,6 @@ def refresh_midi_sound_settings(
         return
     elapsed = min(active_midi.length, playback_elapsed(active_midi) or 0.0)
     active_midi.tempo = clamp_tempo(tempo)
-    active_midi.melody_only = melody_only
     active_midi.next_index = event_index_after(active_midi.events, elapsed)
     active_midi.last_playback_time = elapsed
     if active_midi.paused:
@@ -4344,24 +5031,15 @@ def refresh_midi_sound_settings(
         active_midi.audio_player.stop()
     try:
         midi_result = load_midi_events(active_midi.source_path)
-        if audio_mode == "midi2":
-            active_midi.audio_player = make_midi_lullaby_audio_file(
-                midi_result.midi_data,
-                active_midi.source_path,
-                active_midi.length + DEMO_REST_SECONDS,
-                sharpness,
-                active_midi.tempo,
-                active_midi.melody_only,
-            )
-        else:
-            active_midi.audio_player = make_midi_audio_file(
-                midi_result.midi_data,
-                active_midi.source_path,
-                active_midi.length + DEMO_REST_SECONDS,
-                sharpness,
-                active_midi.tempo,
-                active_midi.melody_only,
-            )
+        active_midi.audio_player = make_midi_audio_file(
+            midi_result.midi_data,
+            active_midi.source_path,
+            active_midi.length + DEMO_REST_SECONDS,
+            sharpness,
+            active_midi.tempo,
+            audio_mode,
+            bass,
+        )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         print(f"Could not update MIDI sound settings: {exc}", file=sys.stderr)
         active_midi.audio_player = None
@@ -4501,50 +5179,42 @@ def audio_mode_label(audio_mode: str) -> str:
     return AUDIO_MODE_LABELS.get(audio_mode, audio_mode.replace("_", " "))
 
 
-def select_audio_mode(
-    ui: UIState,
-    playlist: Playlist,
-    states: dict[str, ZoneState],
-    active_midi: ActiveMidiPlayback | None,
-    no_audio: bool,
-    audio_mode: str,
-) -> ActiveMidiPlayback | None:
-    """Select the legacy MIDI renderer or the role-aware midi snd 2 renderer."""
-
-    if audio_mode not in AUDIO_MODES:
-        audio_mode = "midi"
-    ui.audio_mode = audio_mode
-    ui.audio_picker_open = False
-    if ui.input_mode != "midi":
-        update_playlist_caption(playlist, active_midi, f"Audio: {audio_mode_label(ui.audio_mode)}")
-        return active_midi
-
-    if active_midi is not None and not no_audio:
-        return start_midi_playback(
-            active_midi.source_path,
-            states,
-            active_midi,
-            no_audio,
-            ui.audio_mode,
-            ui.tone_sharpness,
-            ui.tempo,
-            ui.melody_only,
-        )
-
-    update_playlist_caption(playlist, active_midi, f"Audio: {audio_mode_label(ui.audio_mode)}")
-    return active_midi
+def next_audio_mode(audio_mode: str) -> str:
+    try:
+        index = AUDIO_MODES.index(audio_mode)
+    except ValueError:
+        return AUDIO_MODES[0]
+    return AUDIO_MODES[(index + 1) % len(AUDIO_MODES)]
 
 
-def switch_audio_mode(
-    ui: UIState,
-    playlist: Playlist,
-    states: dict[str, ZoneState],
-    active_midi: ActiveMidiPlayback | None,
-    no_audio: bool,
-) -> ActiveMidiPlayback | None:
-    """Cycle through the available MIDI renderers."""
+def visual_mode_button_label(visual_mode: str) -> str:
+    return {
+        "bars": "BARS",
+        "rings": "RING",
+        "spiral_ring": "SPRL RING",
+        "spiral": "SPRL LED",
+        "leds": "LED",
+        "led2": "LED2",
+    }.get(visual_mode, "BARS")
 
-    return select_audio_mode(ui, playlist, states, active_midi, no_audio, next_audio_mode(ui.audio_mode))
+
+def next_visual_mode(visual_mode: str) -> str:
+    try:
+        index = VISUAL_MODES.index(visual_mode)
+    except ValueError:
+        return VISUAL_MODES[0]
+    return VISUAL_MODES[(index + 1) % len(VISUAL_MODES)]
+
+
+def visual_mode_caption(visual_mode: str) -> str:
+    return {
+        "bars": "Bar visualizer",
+        "rings": "Ring visualizer",
+        "spiral_ring": "Spiral ring visualizer",
+        "spiral": "Spiral LED visualizer",
+        "leds": f"{LED_TOTAL_COUNT} LED note-even preview",
+        "led2": f"{LED2_TOTAL_COUNT} LED cell preview",
+    }.get(visual_mode, "Bar visualizer")
 
 
 def adjust_brightness(ui: UIState, amount: float) -> None:
@@ -4643,170 +5313,13 @@ def handle_library_search_event(event: pygame.event.Event, ui: UIState) -> bool:
     return False
 
 
-def handle_import_search_event(event: pygame.event.Event, ui: UIState) -> bool:
-    """Return True when keyboard input edits the YouTube import search box."""
-
-    if not ui.import_search_active:
-        return False
-    if event.type == pygame.TEXTINPUT:
-        text = "".join(char for char in event.text if char.isalnum() or char in " -_().,'&")
-        ui.import_search = (ui.import_search + text)[:80]
-        return True
-    if event.type == pygame.KEYDOWN:
-        if event.key == pygame.K_ESCAPE:
-            ui.import_search_active = False
-            return True
-        if event.key == pygame.K_RETURN:
-            ui.import_search_active = False
-            start_youtube_search_job(ui)
-            return True
-        if event.key == pygame.K_BACKSPACE:
-            ui.import_search = ui.import_search[:-1]
-            return True
-        if event.key == pygame.K_DELETE:
-            ui.import_search = ""
-            return True
-        return True
-    return False
-
-
-def import_job_running(ui: UIState) -> bool:
-    return ui.import_worker is not None and ui.import_worker.is_alive()
-
-
-def refresh_review_imports(ui: UIState) -> None:
-    from review_queue import list_pending_imports
-
-    ui.review_imports = list_pending_imports()
-    ui.selected_review_index = max(0, min(ui.selected_review_index, max(0, len(ui.review_imports) - 1)))
-    ui.selected_candidate_index = max(0, ui.selected_candidate_index)
-
-
-def start_youtube_search_job(ui: UIState) -> None:
-    if import_job_running(ui):
-        return
-    query = ui.import_search.strip()
-    if not query:
-        ui.import_error = "Enter a YouTube search first"
-        return
-    ui.import_error = ""
-    ui.import_status = "Searching YouTube"
-    ui.import_results = []
-    ui.selected_youtube_index = -1
-
-    def worker() -> None:
-        try:
-            from youtube_search import search_youtube
-
-            results = search_youtube(query)
-            ui.import_events.put(("search_done", results))
-        except Exception as exc:
-            ui.import_events.put(("error", str(exc)))
-
-    ui.import_worker = threading.Thread(target=worker, daemon=True)
-    ui.import_worker.start()
-
-
-def start_youtube_import_job(ui: UIState, result: dict[str, str]) -> None:
-    if import_job_running(ui):
-        return
-    video_url = result.get("video_url", "")
-    if not video_url:
-        ui.import_error = "No YouTube URL selected"
-        return
-    ui.import_error = ""
-    ui.import_status = "Downloading audio"
-
-    def progress(message: str) -> None:
-        ui.import_events.put(("status", message))
-
-    def worker() -> None:
-        try:
-            from youtube_import import import_youtube_to_review
-
-            summary = import_youtube_to_review(
-                video_url,
-                metadata=result,
-                include_bass=ui.import_include_bass,
-                use_stems=ui.import_use_stems,
-                progress=progress,
-            )
-            ui.import_events.put(("import_done", summary))
-        except Exception as exc:
-            ui.import_events.put(("error", str(exc)))
-
-    ui.import_worker = threading.Thread(target=worker, daemon=True)
-    ui.import_worker.start()
-
-
-def poll_import_events(ui: UIState) -> None:
-    while True:
-        try:
-            event_type, payload = ui.import_events.get_nowait()
-        except queue.Empty:
-            break
-        if event_type == "status":
-            ui.import_status = str(payload)
-            ui.import_error = ""
-        elif event_type == "search_done":
-            ui.import_results = list(payload)
-            ui.selected_youtube_index = 0 if ui.import_results else -1
-            ui.import_status = "Search complete" if ui.import_results else "No YouTube videos found"
-            ui.import_error = ""
-        elif event_type == "import_done":
-            summary = payload if isinstance(payload, dict) else {}
-            ui.import_status = str(summary.get("status", "Ready for review"))
-            ui.import_error = ""
-            ui.import_tab = "review"
-            refresh_review_imports(ui)
-        elif event_type == "error":
-            ui.import_error = str(payload)
-            ui.import_status = "Failed"
-
-
-def selected_review_candidate(ui: UIState) -> tuple[Path, Path] | None:
-    if not ui.review_imports:
-        return None
-    ui.selected_review_index = max(0, min(ui.selected_review_index, len(ui.review_imports) - 1))
-    selected_import = ui.review_imports[ui.selected_review_index]
-    summary = selected_import.get("summary", {})
-    candidates = summary.get("candidates", []) if isinstance(summary, dict) else []
-    visible_candidates = [
-        candidate
-        for candidate in candidates
-        if isinstance(candidate, dict) and not candidate.get("rejected")
-    ]
-    if not visible_candidates:
-        return None
-    ui.selected_candidate_index = max(0, min(ui.selected_candidate_index, len(visible_candidates) - 1))
-    candidate = visible_candidates[ui.selected_candidate_index]
-    return Path(str(selected_import["import_dir"])), Path(str(candidate.get("candidate_path", "")))
-
-
-def review_candidate_at(ui: UIState, candidate_index: int) -> tuple[Path, Path] | None:
-    if not ui.review_imports:
-        return None
-    ui.selected_review_index = max(0, min(ui.selected_review_index, len(ui.review_imports) - 1))
-    selected_import = ui.review_imports[ui.selected_review_index]
-    summary = selected_import.get("summary", {})
-    candidates = summary.get("candidates", []) if isinstance(summary, dict) else []
-    visible_candidates = [
-        candidate
-        for candidate in candidates
-        if isinstance(candidate, dict) and not candidate.get("rejected")
-    ]
-    if not 0 <= candidate_index < len(visible_candidates):
-        return None
-    candidate = visible_candidates[candidate_index]
-    ui.selected_candidate_index = candidate_index
-    return Path(str(selected_import["import_dir"])), Path(str(candidate.get("candidate_path", "")))
-
-
 def handle_app_mouse_down(
     pos: tuple[int, int],
+    screen_size: tuple[int, int],
     library: PlaylistLibrary,
     ui: UIState,
     states: dict[str, ZoneState],
+    octave_states: dict[tuple[str, int], ZoneState],
     active_midi: ActiveMidiPlayback | None,
     no_audio: bool,
     keyboard_tones: dict[tuple[str, int, bool, int, str], AudioPlayer],
@@ -4855,9 +5368,6 @@ def handle_app_mouse_down(
             ui.pending_delete_library_path = None
         return active_midi
 
-    # Some controls sit inside larger clickable rows, like YouTube result actions
-    # inside a result row. Prefer the smallest hit target so the visible button
-    # gets the click instead of the background row.
     clicked_buttons = [
         (rect.width * rect.height, -order, action, rect)
         for order, (action, rect) in enumerate(ui.button_rects.items())
@@ -4866,158 +5376,6 @@ def handle_app_mouse_down(
     clicked_buttons.sort()
 
     for _, _, action, rect in clicked_buttons:
-        if ui.audio_picker_open and action != "audio_mode" and not action.startswith("audio_choice_"):
-            ui.audio_picker_open = False
-        if action == "import_panel":
-            ui.import_panel_open = not ui.import_panel_open
-            ui.import_tab = "review" if ui.import_panel_open and ui.review_imports else ui.import_tab
-            if ui.import_panel_open:
-                refresh_review_imports(ui)
-            return active_midi
-        if action == "import_close":
-            ui.import_panel_open = False
-            ui.import_search_active = False
-            return active_midi
-        if action == "import_tab_search":
-            ui.import_tab = "search"
-            ui.import_search_active = False
-            return active_midi
-        if action == "import_tab_review":
-            ui.import_tab = "review"
-            ui.import_search_active = False
-            refresh_review_imports(ui)
-            return active_midi
-        if action == "youtube_search_field":
-            ui.import_search_active = True
-            ui.import_tab = "search"
-            return active_midi
-        if action == "youtube_search_go":
-            ui.import_search_active = False
-            start_youtube_search_job(ui)
-            return active_midi
-        if action == "youtube_use_stems":
-            ui.import_use_stems = not ui.import_use_stems
-            if not ui.import_use_stems:
-                ui.import_include_bass = False
-            return active_midi
-        if action == "youtube_include_bass":
-            ui.import_include_bass = not ui.import_include_bass
-            return active_midi
-        if action.startswith("youtube_result_") or action.startswith("youtube_select_"):
-            try:
-                ui.selected_youtube_index = int(action.rsplit("_", 1)[1])
-                if 0 <= ui.selected_youtube_index < len(ui.import_results):
-                    title = ui.import_results[ui.selected_youtube_index].get("title", "video")
-                    ui.import_status = f"Selected: {title}"
-                    ui.import_error = ""
-            except ValueError:
-                pass
-            return active_midi
-        if action.startswith("youtube_convert_"):
-            try:
-                index = int(action.rsplit("_", 1)[1])
-            except ValueError:
-                return active_midi
-            if 0 <= index < len(ui.import_results):
-                ui.selected_youtube_index = index
-                start_youtube_import_job(ui, ui.import_results[index])
-            return active_midi
-        if action == "review_refresh":
-            refresh_review_imports(ui)
-            return active_midi
-        if action == "review_add_to_playlist":
-            ui.review_add_to_playlist = not ui.review_add_to_playlist
-            return active_midi
-        if action == "review_reject_import":
-            if ui.review_imports:
-                from review_queue import reject_import
-
-                selected_import = ui.review_imports[ui.selected_review_index]
-                reject_import(Path(str(selected_import["import_dir"])))
-                refresh_review_imports(ui)
-                update_playlist_caption(playlist, active_midi, "Import rejected")
-            return active_midi
-        if action.startswith("review_import_"):
-            try:
-                ui.selected_review_index = int(action.rsplit("_", 1)[1])
-                ui.selected_candidate_index = 0
-            except ValueError:
-                pass
-            return active_midi
-        if action.startswith("review_candidate_"):
-            try:
-                ui.selected_candidate_index = int(action.rsplit("_", 1)[1])
-            except ValueError:
-                pass
-            return active_midi
-        if action.startswith("review_preview_") or action.startswith("review_visualize_"):
-            try:
-                index = int(action.rsplit("_", 1)[1])
-            except ValueError:
-                return active_midi
-            candidate = review_candidate_at(ui, index)
-            if candidate is None:
-                return active_midi
-            _, candidate_path = candidate
-            if not candidate_path.exists():
-                ui.import_error = f"Missing candidate: {candidate_path.name}"
-                return active_midi
-            ui.input_mode = "midi"
-            playback = start_midi_playback(
-                candidate_path,
-                states,
-                active_midi,
-                no_audio,
-                ui.audio_mode,
-                ui.tone_sharpness,
-                ui.tempo,
-                ui.melody_only,
-            )
-            update_playlist_caption(playlist, playback, f"PENDING REVIEW - {candidate_path.name}")
-            return playback
-        if action.startswith("review_approve_"):
-            try:
-                index = int(action.rsplit("_", 1)[1])
-            except ValueError:
-                return active_midi
-            candidate = review_candidate_at(ui, index)
-            if candidate is None:
-                return active_midi
-            import_dir, candidate_path = candidate
-            if not candidate_path.exists():
-                ui.import_error = f"Missing candidate: {candidate_path.name}"
-                return active_midi
-            from review_queue import approve_candidate
-
-            metadata = approve_candidate(import_dir, candidate_path, ui.review_add_to_playlist)
-            approved_path = Path(str(metadata["library_midi_path"]))
-            try:
-                _, map_path = ensure_visual_map_for_midi(approved_path, force=True)
-                update_library_visual_map_metadata(approved_path, map_path)
-            except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
-                ui.import_error = f"Approved, but visual map failed: {exc}"
-            library.add_to_library([approved_path])
-            if ui.review_add_to_playlist:
-                add_track_to_playlist(playlist, approved_path)
-            refresh_review_imports(ui)
-            update_playlist_caption(playlist, active_midi, "Approved into library")
-            return active_midi
-        if action.startswith("review_reject_candidate_"):
-            try:
-                index = int(action.rsplit("_", 1)[1])
-            except ValueError:
-                return active_midi
-            candidate = review_candidate_at(ui, index)
-            if candidate is None:
-                return active_midi
-            import_dir, candidate_path = candidate
-            from review_queue import reject_candidate
-
-            reject_candidate(import_dir, candidate_path)
-            refresh_review_imports(ui)
-            update_playlist_caption(playlist, active_midi, "Candidate skipped")
-            return active_midi
-
         if action == "toggle":
             ui.sidebar_open = not ui.sidebar_open
             return active_midi
@@ -5044,7 +5402,7 @@ def handle_app_mouse_down(
                 ui.audio_mode,
                 ui.tone_sharpness,
                 ui.tempo,
-                ui.melody_only,
+                ui.bass,
             )
         if action == "prev":
             ui.input_mode = "midi"
@@ -5056,7 +5414,7 @@ def handle_app_mouse_down(
                 ui.audio_mode,
                 ui.tone_sharpness,
                 ui.tempo,
-                ui.melody_only,
+                ui.bass,
             )
         if action == "music_debugger":
             if music_debugger is None:
@@ -5077,20 +5435,6 @@ def handle_app_mouse_down(
                     "Debugger open" if ui.music_debugger_open else "Debugger failed",
                 )
             return active_midi
-        if action == "melody_only":
-            ui.melody_only = not ui.melody_only
-            if active_midi is not None:
-                active_midi.melody_only = ui.melody_only
-                refresh_midi_sound_settings(
-                    active_midi,
-                    ui.tone_sharpness,
-                    ui.tempo,
-                    ui.melody_only,
-                    no_audio,
-                    ui.audio_mode,
-                )
-            update_playlist_caption(playlist, active_midi, "Melody only" if ui.melody_only else "Full MIDI")
-            return active_midi
         if action == "auto":
             ui.autoplay = not ui.autoplay
             update_playlist_caption(playlist, active_midi, "Autoplay on" if ui.autoplay else "Autoplay off")
@@ -5104,23 +5448,24 @@ def handle_app_mouse_down(
             )
             return active_midi
         if action == "visual_mode":
-            ui.visual_mode = "rings" if ui.visual_mode == "bars" else "bars"
+            ui.visual_mode = next_visual_mode(ui.visual_mode)
             if music_debugger is not None:
                 send_music_debugger_display_mode(music_debugger, ui.visual_mode)
-            update_playlist_caption(
-                playlist,
-                active_midi,
-                "Ring visualizer" if ui.visual_mode == "rings" else "Bar visualizer",
-            )
+            update_playlist_caption(playlist, active_midi, visual_mode_caption(ui.visual_mode))
             return active_midi
         if action == "audio_mode":
-            ui.audio_picker_open = not ui.audio_picker_open
+            ui.audio_mode = next_audio_mode(ui.audio_mode)
+            refresh_midi_sound_settings(
+                active_midi,
+                ui.tone_sharpness,
+                ui.tempo,
+                ui.bass,
+                no_audio,
+                ui.audio_mode,
+            )
+            update_playlist_caption(playlist, active_midi, f"Audio: {audio_mode_label(ui.audio_mode)}")
             return active_midi
-        if action.startswith("audio_choice_"):
-            selected_mode = action.removeprefix("audio_choice_")
-            return select_audio_mode(ui, playlist, states, active_midi, no_audio, selected_mode)
         if action == "brightness_slider":
-            ui.audio_picker_open = False
             slider_rect = ui.button_rects["brightness_slider"]
             set_brightness_from_slider(ui, pos[0], slider_rect)
             ui.dragging_brightness = True
@@ -5143,6 +5488,12 @@ def handle_app_mouse_down(
             set_tempo_from_slider(ui, pos[0], slider_rect)
             ui.dragging_tempo = True
             update_playlist_caption(playlist, active_midi, "Tempo updated")
+            return active_midi
+        if action == "bass_slider":
+            slider_rect = ui.button_rects["bass_slider"]
+            set_bass_from_slider(ui, pos[0], slider_rect)
+            ui.dragging_bass = True
+            update_playlist_caption(playlist, active_midi, "Bass updated")
             return active_midi
         if action == "toggle_playlists":
             ui.playlists_open = not ui.playlists_open
@@ -5167,10 +5518,6 @@ def handle_app_mouse_down(
             ui.song_scroll = 0
             update_playlist_caption(library.selected(), active_midi)
             return active_midi
-
-    if ui.audio_picker_open:
-        ui.audio_picker_open = False
-        return active_midi
 
     for index, rect in ui.playlist_delete_rects:
         if rect.collidepoint(pos):
@@ -5225,7 +5572,7 @@ def handle_app_mouse_down(
                 ui.audio_mode,
                 ui.tone_sharpness,
                 ui.tempo,
-                ui.melody_only,
+                ui.bass,
             )
 
     for playlist_index, song_index, rect in ui.song_delete_rects:
@@ -5264,7 +5611,7 @@ def handle_app_mouse_down(
                 ui.audio_mode,
                 ui.tone_sharpness,
                 ui.tempo,
-                ui.melody_only,
+                ui.bass,
             )
 
     for path, rect in ui.library_row_rects:
@@ -5276,6 +5623,22 @@ def handle_app_mouse_down(
             ui.dragging_library_path = path
             ui.dragging_library_label = path.stem
             return active_midi
+
+    clicked_cell = visual_cell_at(pos, screen_size, ui)
+    if clicked_cell is not None:
+        note, octave = clicked_cell
+        trigger_note(states, note, octave, night, ui, 124, octave_states)
+        if not no_audio:
+            play_cell_tone(note, octave, keyboard_tones, night, ui.tone_sharpness, ui.audio_mode)
+        if music_debugger is not None and music_debugger.is_running():
+            send_music_debugger_event(
+                music_debugger,
+                VisualNoteEvent(0.0, note, octave, 124, APP_TONE_SECONDS),
+                playback_elapsed(active_midi) or 0.0,
+                "cell",
+            )
+        update_playlist_caption(playlist, active_midi, f"Played {'/'.join(NOTE_MAP[note]['labels'])}{octave}")
+        return active_midi
 
     return active_midi
 
@@ -5343,10 +5706,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
         ui.music_debugger_open = music_debugger.start()
         send_music_debugger_display_mode(music_debugger, ui.visual_mode)
     ui.expanded_playlist_indices = {library.selected_index}
-    if args.review_imports:
-        ui.import_panel_open = True
-        ui.import_tab = "review"
-        refresh_review_imports(ui)
     keyboard_tones: dict[tuple[str, int, bool, int, str], AudioPlayer] = {}
     midi_tones: dict[tuple[str, int, bool, int, str], AudioPlayer] = {}
     led_adapter = create_led_adapter(args.led_adapter, args.led_host)
@@ -5365,7 +5724,7 @@ def run_visualizer(args: argparse.Namespace) -> int:
             ui.audio_mode,
             ui.tone_sharpness,
             ui.tempo,
-            ui.melody_only,
+            ui.bass,
         )
     elif args.demo:
         pygame.display.set_caption("LumaScale Phase 1 - Demo")
@@ -5407,12 +5766,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
                 elif (
                     not args.demo
                     and not args.keyboard
-                    and handle_import_search_event(event, ui)
-                ):
-                    pass
-                elif (
-                    not args.demo
-                    and not args.keyboard
                     and handle_library_search_event(event, ui)
                 ):
                     pass
@@ -5430,7 +5783,7 @@ def run_visualizer(args: argparse.Namespace) -> int:
                             ui.audio_mode,
                             ui.tone_sharpness,
                             ui.tempo,
-                            ui.melody_only,
+                            ui.bass,
                         )
                     elif event.key in {pygame.K_LEFT, pygame.K_p}:
                         ui.input_mode = "midi"
@@ -5442,7 +5795,7 @@ def run_visualizer(args: argparse.Namespace) -> int:
                             ui.audio_mode,
                             ui.tone_sharpness,
                             ui.tempo,
-                            ui.melody_only,
+                            ui.bass,
                         )
                     elif event.key in {pygame.K_RETURN, pygame.K_r}:
                         ui.input_mode = "midi"
@@ -5454,7 +5807,7 @@ def run_visualizer(args: argparse.Namespace) -> int:
                             ui.audio_mode,
                             ui.tone_sharpness,
                             ui.tempo,
-                            ui.melody_only,
+                            ui.bass,
                         )
                     elif event.key == pygame.K_SPACE:
                         if ui.input_mode == "keyboard":
@@ -5489,10 +5842,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
                             args.no_audio,
                             args.night,
                         )
-                    elif event.key == pygame.K_m:
-                        active_midi = switch_audio_mode(
-                            ui, playlist, states, active_midi, args.no_audio
-                        )
                     elif event.key == pygame.K_UP:
                         adjust_brightness(ui, 0.05)
                         update_playlist_caption(playlist, active_midi, "Brightness up")
@@ -5507,9 +5856,11 @@ def run_visualizer(args: argparse.Namespace) -> int:
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and not args.demo and not args.keyboard:
                     active_midi = handle_app_mouse_down(
                         event.pos,
+                        screen.get_size(),
                         library,
                         ui,
                         states,
+                        octave_states,
                         active_midi,
                         args.no_audio,
                         keyboard_tones,
@@ -5520,16 +5871,18 @@ def run_visualizer(args: argparse.Namespace) -> int:
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1 and not args.demo and not args.keyboard:
                     was_dragging_sharpness = ui.dragging_sharpness
                     was_dragging_tempo = ui.dragging_tempo
+                    was_dragging_bass = ui.dragging_bass
                     ui.dragging_brightness = False
                     ui.dragging_sensitivity = False
                     ui.dragging_sharpness = False
                     ui.dragging_tempo = False
-                    if was_dragging_sharpness or was_dragging_tempo:
+                    ui.dragging_bass = False
+                    if was_dragging_sharpness or was_dragging_tempo or was_dragging_bass:
                         refresh_midi_sound_settings(
                             active_midi,
                             ui.tone_sharpness,
                             ui.tempo,
-                            ui.melody_only,
+                            ui.bass,
                             args.no_audio,
                             ui.audio_mode,
                         )
@@ -5551,6 +5904,10 @@ def run_visualizer(args: argparse.Namespace) -> int:
                     slider_rect = ui.button_rects.get("tempo_slider")
                     if slider_rect is not None:
                         set_tempo_from_slider(ui, event.pos[0], slider_rect)
+                elif event.type == pygame.MOUSEMOTION and ui.dragging_bass and not args.demo and not args.keyboard:
+                    slider_rect = ui.button_rects.get("bass_slider")
+                    if slider_rect is not None:
+                        set_bass_from_slider(ui, event.pos[0], slider_rect)
                 elif event.type == pygame.MOUSEWHEEL and not args.demo and not args.keyboard:
                     mouse_x, mouse_y = pygame.mouse.get_pos()
                     if ui.sidebar_open and mouse_x < SIDEBAR_OPEN_WIDTH:
@@ -5580,9 +5937,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
                     else:
                         update_playlist_caption(playlist, active_midi)
                     save_playlist_library(library)
-
-            if not args.demo and not args.keyboard:
-                poll_import_events(ui)
 
             current_ring_playback_id = id(active_midi) if active_midi is not None else None
             if current_ring_playback_id != last_ring_playback_id:
@@ -5629,10 +5983,9 @@ def run_visualizer(args: argparse.Namespace) -> int:
                     for note in sorted(pressed_notes - previous_pressed_notes):
                         send_music_debugger_event(
                             music_debugger,
-                            VisualNoteEvent(0.0, note, 4, 112, KEYBOARD_TONE_SECONDS, False),
+                            VisualNoteEvent(0.0, note, 4, 112, KEYBOARD_TONE_SECONDS),
                             0.0,
                             "keyboard",
-                            False,
                         )
             elif active_midi is not None and ui.input_mode == "midi" and not active_midi.paused:
                 elapsed = playback_elapsed(active_midi) or 0.0
@@ -5650,7 +6003,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
                     active_midi.last_playback_time,
                     args.night,
                     ui,
-                    ui.melody_only,
                     octave_states,
                 )
                 if music_debugger.is_running():
@@ -5660,7 +6012,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
                             note_event,
                             elapsed,
                             "midi",
-                            ui.melody_only,
                         )
                 if triggered_events and is_native_audio_mode(ui.audio_mode) and not args.no_audio:
                     play_midi_app_tones(
@@ -5686,7 +6037,7 @@ def run_visualizer(args: argparse.Namespace) -> int:
                             ui.audio_mode,
                             ui.tone_sharpness,
                             ui.tempo,
-                            ui.melody_only,
+                            ui.bass,
                         )
                     else:
                         stop_playlist_playback(playlist, states, active_midi)
@@ -5708,7 +6059,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
                         demo_events[last_demo_slot],
                         elapsed,
                         "demo",
-                        False,
                     )
 
             update_glows(states, dt)
@@ -5739,27 +6089,6 @@ def run_visualizer(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_youtube_search_cli(query: str) -> int:
-    from youtube_search import search_youtube
-
-    try:
-        results = search_youtube(query)
-    except RuntimeError as exc:
-        print(exc, file=sys.stderr)
-        return 1
-
-    if not results:
-        print("No YouTube videos found.")
-        return 0
-
-    for index, result in enumerate(results, start=1):
-        duration = f" [{result.get('duration')}]" if result.get("duration") else ""
-        print(f"{index}. {result.get('title', 'Untitled')}{duration}")
-        print(f"   {result.get('channel_title', '')}")
-        print(f"   {result.get('video_url', '')}")
-    return 0
-
-
 def collect_existing_imported_midi_paths() -> list[Path]:
     """Find MIDI files already known to the app or stored in import folders."""
 
@@ -5769,9 +6098,6 @@ def collect_existing_imported_midi_paths() -> list[Path]:
     for folder in (
         root / "library" / "midi",
         root / "midi",
-        root / "imports" / "approved",
-        root / "imports" / "pending",
-        root / "imports" / "rejected",
     ):
         if not folder.exists():
             continue
@@ -5847,113 +6173,9 @@ def precompute_visual_maps_for_paths(paths: list[Path]) -> tuple[int, int]:
     return mapped, failed
 
 
-def run_youtube_import_cli(video_url: str, include_bass: bool, use_stems: bool) -> int:
-    from youtube_import import import_youtube_to_review
-
-    def progress(message: str) -> None:
-        print(message)
-
-    summary = import_youtube_to_review(
-        video_url,
-        include_bass=include_bass,
-        use_stems=use_stems,
-        progress=progress,
-    )
-    print(json.dumps(summary, indent=2))
-    return 0 if not str(summary.get("status", "")).startswith("Failed") else 1
-
-
-def run_process_imports_cli(include_bass: bool, use_stems: bool) -> int:
-    from review_queue import list_pending_imports
-    from youtube_import import process_pending_import
-
-    pending = list_pending_imports()
-    if not pending:
-        print("No pending imports.")
-        return 0
-
-    processed = 0
-    for item in pending:
-        import_dir = Path(str(item["import_dir"]))
-        summary = item.get("summary", {})
-        if isinstance(summary, dict) and summary.get("candidates"):
-            continue
-        try:
-            result = process_pending_import(
-                import_dir,
-                include_bass=include_bass,
-                use_stems=use_stems,
-                progress=lambda message, name=import_dir.name: print(f"{name}: {message}"),
-            )
-            print(json.dumps(result, indent=2))
-            processed += 1
-        except RuntimeError as exc:
-            print(f"{import_dir.name}: {exc}", file=sys.stderr)
-    if processed == 0:
-        print("No pending imports needed processing.")
-    return 0
-
-
-def run_review_imports_cli() -> int:
-    from review_queue import list_pending_imports
-
-    pending = list_pending_imports()
-    if not pending:
-        print("No pending imports.")
-        return 0
-
-    for index, item in enumerate(pending, start=1):
-        summary = item.get("summary", {})
-        if not isinstance(summary, dict):
-            continue
-        metadata = summary.get("youtube_metadata", {})
-        candidates = summary.get("candidates", [])
-        title = metadata.get("title") if isinstance(metadata, dict) else ""
-        print(f"{index}. {title or Path(str(item['import_dir'])).name}")
-        print(f"   status: {summary.get('status', 'Pending')}")
-        print(f"   folder: {item['import_dir']}")
-        for candidate in candidates if isinstance(candidates, list) else []:
-            print(
-                "   - "
-                f"{candidate.get('candidate_filename', 'candidate.mid')} "
-                f"score={float(candidate.get('lullaby_suitability_score', 0)):.1f} "
-                f"notes={candidate.get('total_notes', 0)}"
-            )
-    return 0
-
-
-def run_midi_render_debug_cli(path: Path) -> int:
-    """Render a MIDI file through midi snd 2 and print its debug report."""
-
-    midi_result = load_midi_events(path)
-    from midi_lullaby_renderer import render_midi_lullaby_audio
-
-    result = render_midi_lullaby_audio(
-        midi_data=midi_result.midi_data,
-        source_path=path,
-        output_dir=AUDIO_CACHE_DIR,
-        loop_length=midi_result.length + DEMO_REST_SECONDS,
-        sharpness=1.0,
-        tempo=1.0,
-        melody_only=False,
-    )
-    print(json.dumps(result.report, indent=2))
-    print(f"audio: {result.output_path}")
-    print(f"report: {result.report_path}")
-    return 0
-
-
 def main() -> int:
     args = parse_args()
     try:
-        if args.midi_render_debug:
-            return run_midi_render_debug_cli(args.midi_render_debug)
-        if args.youtube_search:
-            return run_youtube_search_cli(args.youtube_search)
-        if args.youtube_import:
-            return run_youtube_import_cli(args.youtube_import, args.include_bass, not args.no_stems)
-        if args.process_imports:
-            return run_process_imports_cli(args.include_bass, not args.no_stems)
         if args.map_imported_songs:
             return run_map_imported_songs_cli()
         return run_visualizer(args)

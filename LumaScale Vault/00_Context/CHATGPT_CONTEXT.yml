@@ -1,0 +1,287 @@
+schema: lumascale.chatgpt_context.v1
+purpose: >
+  Machine-readable project context for ChatGPT, Codex, and GitHub semantic
+  search. This file is intentionally dense with stable keywords, verified
+  facts, source paths, and constraints.
+
+project:
+  name: LumaScale
+  repository_url: https://github.com/mdobbins777/lumascale
+  verified_local_repo_path: /Users/michaeldobbins/Desktop/LumaScale/build-a-local-python-mvp-called
+  preferred_path_checked_first: /Users/michaeldobbins/Desktop/lumascale
+  product_summary: >
+    Local Python and pygame application that visualizes MIDI as a calm,
+    nursery-safe musical light language.
+  product_feel:
+    - soft
+    - glowy
+    - deterministic
+    - readable
+    - musical
+    - nursery-safe
+  avoid:
+    - strobing
+    - harsh flashes
+    - rapid hard cuts
+    - chaotic MIDI spam
+    - nightclub visuals
+    - unsafe brightness behavior
+
+read_this_first:
+  human_context:
+    - LumaScale Vault/00_Context/CONTEXT.md
+    - LumaScale Vault/00_Context/CODEX_RULES.md
+    - LumaScale Vault/00_Context/DECISIONS.md
+    - LumaScale Vault/03_Hardware/Chicago_MVP_Build_Plan.md
+    - LumaScale Vault/02_Software/Architecture.md
+    - LumaScale Vault/02_Software/Testing_and_Verification.md
+  source_docs:
+    - README.md
+    - docs/PROJECT_CONTEXT.md
+    - docs/ARCHITECTURE.md
+    - docs/ROADMAP.md
+  machine_context:
+    - LumaScale Vault/00_Context/CHATGPT_CONTEXT.yml
+    - LumaScale Vault/00_Context/SEMANTIC_INDEX.yml
+
+core_mapping:
+  canonical_source: main.py
+  canonical_symbol: NOTE_MAP
+  rules:
+    note_identity: color
+    pitch_class_position: fixed_visual_zone
+    octave: brightness_ring_layer_spiral_layer_or_led_layer
+    velocity: glow_strength
+    tempo_beat: soft_center_pulse
+  chromatic_notes:
+    - {position: 1, labels: [C], internal_note: C, pitch_class: 0, key: A, rgb: [255, 72, 84]}
+    - {position: 2, labels: [C#, Db], internal_note: C_SHARP, pitch_class: 1, key: W, rgb: [255, 106, 70]}
+    - {position: 3, labels: [D], internal_note: D, pitch_class: 2, key: S, rgb: [255, 142, 58]}
+    - {position: 4, labels: [D#, Eb], internal_note: D_SHARP, pitch_class: 3, key: E, rgb: [255, 184, 72]}
+    - {position: 5, labels: [E], internal_note: E, pitch_class: 4, key: D, rgb: [255, 220, 88]}
+    - {position: 6, labels: [F], internal_note: F, pitch_class: 5, key: F, rgb: [88, 214, 141]}
+    - {position: 7, labels: [F#, Gb], internal_note: F_SHARP, pitch_class: 6, key: T, rgb: [78, 212, 183]}
+    - {position: 8, labels: [G], internal_note: G, pitch_class: 7, key: G, rgb: [84, 211, 224]}
+    - {position: 9, labels: [G#, Ab], internal_note: G_SHARP, pitch_class: 8, key: Y, rgb: [82, 184, 240]}
+    - {position: 10, labels: [A], internal_note: A, pitch_class: 9, key: H, rgb: [96, 151, 255]}
+    - {position: 11, labels: [A#, Bb], internal_note: A_SHARP, pitch_class: 10, key: U, rgb: [136, 129, 255]}
+    - {position: 12, labels: [B], internal_note: B, pitch_class: 11, key: J, rgb: [180, 112, 255]}
+
+current_source_files:
+  main.py:
+    role: Main pygame app, CLI, UI, playback, MIDI loading, visual mapping, visualizers, audio rendering, playlists, library.
+    important_symbols:
+      - NOTE_MAP
+      - AUDIO_MODES
+      - VISUAL_MODES
+      - ZoneState
+      - VisualNoteEvent
+      - MidiLoadResult
+      - ActiveMidiPlayback
+      - Playlist
+      - PlaylistLibrary
+      - UIState
+      - AudioPlayer
+      - MusicDebuggerClient
+  music_debugger.py:
+    role: Separate pygame debugger window for note timing, piano roll, ring/spiral/LED views, diagnostic stream.
+    important_symbols:
+      - DebugState
+      - handle_message
+      - draw_note_highway
+      - draw_ring_debugger
+      - draw_spiral_ring_debugger
+      - draw_spiral_debugger
+      - draw_led_ring_debugger
+      - draw_led2_debugger
+      - run_debugger
+  led_adapters.py:
+    role: Future hardware adapter scaffold.
+    important_symbols:
+      - LEDZone
+      - LEDFrame
+      - LEDAdapter
+      - NullLEDAdapter
+      - MockLEDAdapter
+      - create_led_adapter
+  renderer_smoke_test.py:
+    role: Lightweight MIDI and audio renderer regression smoke test.
+  midi_test_fixtures.py:
+    role: Generates local MIDI fixtures for renderer smoke tests.
+
+current_modes:
+  audio:
+    source_symbol: AUDIO_MODES
+    values:
+      - id: midi
+        label: MIDI SND
+        meaning: Legacy local synthesized MIDI renderer.
+      - id: score
+        label: SCORE SND
+        meaning: Optional local MuseScore-backed renderer with fallback to MIDI SND.
+    not_present:
+      - MIDI SND 2
+  visualizers:
+    source_symbol: VISUAL_MODES
+    values:
+      - {id: bars, label: BARS, meaning: Horizontal 12-zone note visualizer.}
+      - {id: rings, label: RING, meaning: Chromatic ring with octave layers.}
+      - {id: spiral_ring, label: SPRL RING, meaning: Large ring-style cells on continuous chromatic spiral.}
+      - {id: spiral, label: SPRL LED, meaning: Small LED-style cells on continuous chromatic spiral.}
+      - {id: leds, label: LED, meaning: 1449 LED note-even RGBW hardware preview.}
+      - {id: led2, label: LED2, meaning: 61 LED low-complexity hardware preview.}
+
+verified_cli:
+  main_py:
+    - .venv/bin/python main.py --help
+    - .venv/bin/python main.py
+    - .venv/bin/python main.py --demo
+    - .venv/bin/python main.py --midi midi/twinkle-twinkle-little-star.mid
+    - .venv/bin/python main.py --midi midi/twinkle-twinkle-little-star.mid --no-audio
+    - .venv/bin/python main.py --audio-mode midi
+    - .venv/bin/python main.py --audio-mode score
+    - .venv/bin/python main.py --visualizer rings
+    - .venv/bin/python main.py --visualizer spiral_ring
+    - .venv/bin/python main.py --visualizer spiral
+    - .venv/bin/python main.py --visualizer leds
+    - .venv/bin/python main.py --visualizer led2
+    - .venv/bin/python main.py --keyboard
+    - .venv/bin/python main.py --map-imported-songs
+    - .venv/bin/python main.py --midi midi/twinkle-twinkle-little-star.mid --music-debugger
+    - .venv/bin/python main.py --midi midi/twinkle-twinkle-little-star.mid --led-adapter mock
+  debugger:
+    - .venv/bin/python music_debugger.py --help
+    - .venv/bin/python music_debugger.py --self-test --duration 5
+  verification:
+    - .venv/bin/python -m py_compile main.py music_debugger.py led_adapters.py
+    - .venv/bin/python renderer_smoke_test.py
+
+runtime_and_generated_paths_do_not_commit:
+  - .venv/
+  - .venv-pipeline/
+  - .env
+  - .env.*
+  - .lumascale_audio/
+  - .lumascale_playlists.json
+  - imports/
+  - library/
+  - midi/test_fixtures/
+  - generated audio
+  - generated MIDI
+  - local personal MIDI libraries
+
+removed_or_non_current:
+  confirmed_by: CHANGELOG.md and current rg --files inventory
+  items:
+    - experimental import pipeline
+    - second MIDI renderer
+    - YouTube import/review pipeline behavior
+    - MIDI SND 2
+
+semantic_keywords:
+  product:
+    - LumaScale
+    - nursery-safe musical light language
+    - calm MIDI visualizer
+    - deterministic note color octave mapping
+    - parent trust
+  software:
+    - pygame app
+    - MIDI playback
+    - pretty_midi
+    - MuseScore renderer
+    - playlist library
+    - music debugger
+    - visual map
+    - LED adapter scaffold
+  safety:
+    - brightness cap
+    - night mode
+    - soft fade
+    - no strobing
+    - no harsh flashes
+  hardware:
+    - RGBW LED ring
+    - LED2
+    - smart LED adapter
+    - wall-powered halo
+    - diffuser enclosure
+    - MVP light puck
+    - 61 LED prototype
+    - hardware CAD
+    - addressable LED strip segments
+    - 8 mm diffused NeoPixel-style LEDs
+    - ESP32 Feather controller
+    - 74AHCT125 level shifter
+    - 5V power distribution
+    - 5.5/2.1 mm DC input
+    - Chicago MVP build plan
+    - CPL Maker Lab
+    - Pumping Station One
+    - mHUB
+    - WLED bench test
+
+chicago_hardware_build:
+  primary_note: LumaScale Vault/03_Hardware/Chicago_MVP_Build_Plan.md
+  recommended_path:
+    - Bench-test 10-20 LEDs with ESP32/WLED or a tiny test sketch.
+    - Test real 60 LED/m strip bend radius against the spiral path.
+    - Use Chicago Public Library Maker Lab for fabrication and diffuser tests.
+    - Use Pumping Station: One for electronics/soldering/power sanity checks.
+    - Use mHUB or paid shops only after the basic LED/diffuser prototype works.
+  local_resources:
+    - name: Chicago Public Library Maker Lab
+      best_for: 3D printing, laser-cut diffuser tests, beginner fabrication help
+      url: https://www.chipublib.org/maker-lab/
+    - name: Pumping Station One
+      best_for: electronics help, soldering guidance, LED strip sanity checks
+      url: https://pumpingstationone.org/
+    - name: mHUB
+      best_for: guided prototyping, technical assistance, serious hardware support
+      url: https://mhub.org/prototyping-lab
+    - name: Micro Center Chicago
+      best_for: local pickup of maker parts and tools when in stock
+      url: https://www.microcenter.com/site/stores/chicago.aspx
+
+cad_outputs:
+  mvp_led2_light_puck:
+    source:
+      - hardware/cad/lumascale_mvp_led2_puck.py
+      - hardware/cad/lumascale_mvp_led2_exploded.py
+    step:
+      - hardware/cad/lumascale_mvp_led2_puck.step
+      - hardware/cad/lumascale_mvp_led2_exploded.step
+    printable_sidecar:
+      - hardware/cad/lumascale_mvp_led2_exploded.3mf
+    design_note: hardware/cad/lumascale_mvp_led2_design.md
+    layout: LED2
+    led_count: 61
+    assumed_led_hole_diameter_mm: 8.5
+    outer_diameter_mm: 210
+    physical_led_layout: one continuous spiral strip route
+    spiral_strip:
+      start: bottom power-entry side
+      end: center pulse LED
+      turns: 3
+      average_led_pitch_mm: 16.9
+      reference_strip_density: 60 LED/m class
+    electronics_modeled:
+      - one continuous spiral strip-route placeholder
+      - 61 diffused 8 mm LED bodies
+      - ESP32 Feather V2-size controller envelope
+      - 74AHCT125-style level shifter
+      - fused 5V distribution board
+      - 1000 uF-class bulk capacitor placeholder
+      - 5V/ground/data wire harness
+      - recessed round 5.5/2.1 mm DC input jack
+      - removable rear electronics service cover
+      - bottom power tunnel
+    build_note: >
+      The physical MVP now favors a one-strip spiral for easier assembly.
+      Test real strip bend radius and diffuser behavior before printing the
+      full enclosure. LED2 note/octave meaning should be mapped onto physical
+      spiral indices in firmware or led_adapters.py.
+    assembled_view_note: >
+      The assembled STEP hides the electronics behind the rear cover and does
+      not include the optional tabletop stand as a separate side object. Use
+      the exploded STEP/3MF to inspect the electronics, rear cover, and stand.
